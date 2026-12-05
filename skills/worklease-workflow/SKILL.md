@@ -174,7 +174,7 @@ the authoritative provider receipt before checkpoint and release.
 Assignment, status, comments, branches, worktrees, local locks, and operation
 receipts are not substitutes for a claim or provider checkpoint.
 
-## Experimental remote authority operations
+## Remote authority operations
 
 The provider-neutral contract above is unchanged: the caller still supplies
 source access, mutation authority, canonical resources, provider receipts, and
@@ -182,7 +182,7 @@ review/archive capabilities. A remote Worklease profile changes only the claim
 authority location; it does not make Worklease a provider integration or grant
 provider authority.
 
-The experimental self-hosted remote authority is selected by explicit
+The single-node self-hosted remote authority is selected by explicit
 `--profile NAME`, then `WORKLEASE_PROFILE`, user-side checkout binding, user
 default, or local. `--local` is an explicit local override.
 
@@ -200,7 +200,7 @@ Provider execution, provider cessation, and file replacement remain client-local
 admission.
 
 See [`docs/remote-claim-authority.md`](../../docs/remote-claim-authority.md) for
-experimental setup, operator restart, restore/reopen evidence, and unsupported
+setup, operator restart, restore/reopen evidence, and unsupported
 boundaries.
 
 Never report remote claim ownership as provider fencing. On uncertain remote

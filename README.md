@@ -220,9 +220,10 @@ Local reads remain setup-free. Remote failures do not fall back to local coordin
 `serve` owns one namespace and SQLite writer; guarded commands and provider effects
 stay on clients.
 
-Remote authority is experimental. It provides no high availability, provider
-fencing, or exactly-once execution. See the
-[remote authority guide](docs/remote-claim-authority.md) for test setup,
+Single-node remote authority runs one SQLite writer per namespace with no
+built-in high availability, multi-namespace serving, provider fencing, or
+exactly-once execution. See the
+[remote authority guide](docs/remote-claim-authority.md) for setup,
 profiles, administration, and recovery.
 
 ## JSON and MCP quick start
@@ -319,9 +320,9 @@ The changelog command rejects empty entries, invalid versions or dates,
 duplicates, and existing releases. The tagged workflow publishes the matching
 changelog section verbatim.
 
-Tagging and publishing require separate owner authorization. Experimental remote
-artifact jobs may build and smoke-test on matching runners without publishing,
-tagging, or pushing.
+Tagging and publishing require separate owner authorization. Release artifact
+jobs may build and smoke-test on matching runners without publishing, tagging,
+or pushing.
 
 ## Prior art
 

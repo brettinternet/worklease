@@ -180,12 +180,12 @@ func fencedBlocks(markdown string) []string {
 func validateRemoteDocs() {
 	guides := map[string][]string{
 		"README.md": {
-			"experimental", "no listener", "no network request", "Local reads remain", "setup-free",
+			"Single-node remote authority", "no listener", "no network request", "Local reads remain", "setup-free",
 			"Remote failures do", "not fall back to local coordination", "server init",
 			"worklease invite issue", "worklease list",
 		},
 		"docs/remote-claim-authority.md": {
-			"**experimental**", "## Two-machine quickstart", "Temporary trusted-LAN cleartext test only",
+			"**single-node**", "## Two-machine quickstart", "Temporary trusted-LAN cleartext test only",
 			"worklease profile add NAME", "--authority-id ID", "--allow-insecure-http",
 			"--invite-file FILE", "--invite-fd N", "--role read|write|admin", "--expected-recovery-revision N",
 			"--attestation-file FILE", "--selected-cutoff RFC3339", "--loss-interval-start RFC3339", "gc --apply", "--cutoff TIME", "--retention-days N",
@@ -199,11 +199,11 @@ func validateRemoteDocs() {
 			"+2,218,770 B", "+5,344,688 B", "+2,396,120 B", "+5,856,672 B",
 		},
 		"docs/cli-reference.md": {
-			"## Experimental remote authority", "--profile", "--local", "server restore", "recovery status|reopen",
+			"## Remote authority", "--profile", "--local", "server restore", "recovery status|reopen",
 			"one namespace", "SQLite writer", "does not provide HA", "unsupported operations",
 		},
 		"docs/mcp.md": {
-			"Experimental remote profile", "--profile NAME", "local reads remain setup-free",
+			"### Remote profile", "--profile NAME", "local reads remain setup-free",
 			"key", "acquire", "status", "list", "heartbeat", "checkpoint", "verify", "watch", "events", "release", "instructions",
 			"Enrollment, administration", "remain outside MCP", "authentication-required", "operation-kind-unsupported",
 		},

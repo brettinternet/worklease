@@ -3,8 +3,10 @@
 A fresh local Worklease install needs no client configuration. Use `worklease acquire`,
 `status`, and `release` directly. For agent-led installation, local/remote selection,
 and verification, start with the [agent setup guide](agent-setup.md) or
-`worklease instructions setup`. MCP and native edit guards are separate,
-optional integrations.
+`worklease instructions setup`. Remote authority is single-node (one SQLite writer
+per namespace; no built-in HA, multi-namespace serving, or provider fencing); see
+the [remote authority guide](remote-claim-authority.md). MCP and native edit guards
+are separate, optional integrations.
 
 ## MCP
 

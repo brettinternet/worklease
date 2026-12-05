@@ -106,9 +106,9 @@ bind handles and cursors. Resource keys may be host-local. MCP does not discover
 provider work, perform provider writes, or prove provider-side fencing. A client
 must verify its authoritative provider checkpoint before release.
 
-### Experimental remote profile
+### Remote profile
 
-The experimental remote authority is never an MCP endpoint. `worklease mcp`
+The single-node remote authority is never an MCP endpoint. `worklease mcp`
 stays local and uses HTTPS only when a profile is selected. Credentials,
 handles, and pending requests remain on the client host.
 
@@ -132,7 +132,7 @@ worklease enroll --profile NAME (--invite-file FILE|--invite-fd N) [--label TEXT
 Remote failures retain stable reasons such as `authentication-required`,
 `installation-revoked`, `already-claimed`, `authority-restored`,
 `unknown-outcome`, and `operation-kind-unsupported`; they are not flattened to
-prose. See the [experimental remote authority guide](remote-claim-authority.md)
+prose. See the [remote authority guide](remote-claim-authority.md)
 for hosted deployment, recovery, and unsupported boundaries.
 
 Native editor guards are optional and separate; see [setup](setup.md).

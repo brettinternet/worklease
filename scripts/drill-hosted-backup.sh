@@ -193,6 +193,13 @@ docker run -d --name "$replicator_name" --user "$user" --network "$network" \
   --mount "type=volume,source=$meta_volume,target=/var/lib/litestream" \
   "$litestream_image" replicate >/dev/null
 
+attempt=0
+until docker exec "$replicator_name" test -S /var/lib/litestream/litestream.sock >/dev/null 2>&1; do
+  attempt=$((attempt + 1))
+  [ "$attempt" -lt 100 ] || { docker logs "$replicator_name" >&2; fail "litestream control socket did not become ready"; }
+  sleep 0.1
+done
+
 # Snapshot first so the claim below replicates as incremental WAL changes.
 replica_sync "$evidence/litestream-sync-snapshot.json"
 

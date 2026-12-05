@@ -35,7 +35,8 @@ matching setup reference.
 | Use an existing remote authority | Follow `instructions remote`; obtain an administrator-issued invite privately. |
 | Host a new remote authority | Follow `instructions server`; confirm deployment and network exposure before making changes. |
 
-Remote authority is experimental.
+Remote authority is single-node (one SQLite writer per namespace; no built-in
+HA, multi-namespace serving, or provider fencing).
 
 Hosting a claim authority with `worklease serve` is separate from the optional
 local MCP stdio server, `worklease mcp`.

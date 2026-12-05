@@ -16,7 +16,7 @@ The caller supplies source resolution/discovery, item reads and durable writes,
 dependency/status mapping, one to 32 exact ordered claim resources, claim
 authority, provider receipts, and optional review/archive operations.
 
-Worklease uses the local SQLite authority by default. An experimental,
+Worklease uses the local SQLite authority by default. A single-node,
 self-hosted remote authority is available only when explicitly selected. Either
 authority coordinates claims; neither discovers provider work, authenticates to
 providers, performs provider writes, or proves provider-side fencing. Source
@@ -83,7 +83,7 @@ checkpoint, and reports the distinct `cancelled` outcome. Every other release
 requires a verified provider checkpoint; a started or unresolved/unknown
 operation forbids cancellation.
 
-The local authority is the default. The experimental remote authority requires
+The local authority is the default. The single-node remote authority requires
 explicit selection, and a configured remote failure never silently falls back
 to local. Handles and event/watch cursors bind to an immutable authority ID.
 

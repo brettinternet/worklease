@@ -44,9 +44,11 @@ files or split the home across volumes.
 SQLite WAL requires a local, single-host filesystem. Network filesystems are
 unsupported.
 
-Run one writable container against a hosted home, never multiple replicas or two
-writable copies. Upgrades are stop-before-start: stop the old container
-completely, retain the home, then start the new image.
+Run one writable container against a hosted home (one SQLite writer per
+namespace), never multiple replicas or two writable copies. There is no built-in
+HA, multi-namespace serving, or provider-side fencing. Upgrades are
+stop-before-start: stop the old container completely, retain the home, then
+start the new image.
 
 The hosted lock rejects a second cooperating writer but cannot make independent
 writable copies safe.

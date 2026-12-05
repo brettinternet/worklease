@@ -1,11 +1,11 @@
-# Experimental remote claim authority
+# Remote claim authority
 
 ## Status and scope
 
-The remote claim authority is **experimental**. It is an opt-in, self-hosted
-capability in the standard Worklease binary, validated only within the limits of
-the acceptance evidence linked below. Worklease does not host this service and
-makes no high-availability, distributed-fencing, provider-transaction, or
+The remote claim authority is a **single-node**, opt-in, self-hosted capability
+in the standard Worklease binary (one SQLite writer per namespace; no built-in
+HA or multi-namespace serving). Worklease does not host this service and makes
+no high-availability, distributed-fencing, provider-transaction, or
 exactly-once execution claim.
 
 The authority coordinates cooperating clients across hosts. The guarded child,
@@ -563,7 +563,7 @@ It is not a recovery import and does not erase unresolved risk.
 
 Both commands are offline; there is no HTTP reset or retirement route.
 
-The experimental release explicitly does **not** support:
+Single-node remote authority explicitly does **not** support:
 
 - remote `replace-file` or remote file replacement;
 - remote provider execution, provider cessation, or provider-side fencing;
@@ -652,5 +652,4 @@ runners:
 
 The workflow dispatched artifact jobs only; it did not publish, tag, or push.
 Public publication, tagging, pushing, and release execution require separate
-owner authorization. Promotion from experimental status likewise requires
-additional evidence and an explicit product decision.
+owner authorization.

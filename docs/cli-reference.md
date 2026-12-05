@@ -533,7 +533,7 @@ worklease --local acquire --session loop-a --resource coordination:local
 worklease --profile team status --session loop-a # resumes the team-authority slot
 ```
 
-## Experimental remote authority
+## Remote authority
 
 The standard binary uses the network only when you manage or select a remote
 profile, or run `serve`. Remote failures never fall back to local.

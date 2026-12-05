@@ -1,7 +1,7 @@
 # Claim, operation, and recovery model
 
 Worklease coordinates cooperating workers through one selected authority. The
-default owner-private SQLite authority coordinates one host; the experimental
+default owner-private SQLite authority coordinates one host; the single-node
 self-hosted remote authority coordinates enrolled clients across hosts. Neither
 mode replaces a backlog, proves provider writes, or stops uncooperative work.
 
@@ -213,5 +213,5 @@ Worklease does not import or delete Python-era state. Migrate it manually:
 
 See [CLI reference](cli-reference.md) for commands,
 [MCP and JSON](mcp.md) for agent orchestration, and the
-[experimental remote authority guide](remote-claim-authority.md) for cross-host
+[remote authority guide](remote-claim-authority.md) for cross-host
 setup, admission, and recovery.
