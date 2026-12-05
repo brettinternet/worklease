@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/brettinternet/worklease/internal/authority"
 	"github.com/brettinternet/worklease/internal/config"
 	"github.com/brettinternet/worklease/internal/doctor"
 	"github.com/brettinternet/worklease/internal/handle"
@@ -102,6 +103,8 @@ func doctorAction(s *boundary) func(context.Context, *urfave.Command) error {
 
 var remoteDoctorProbeTimeout = 5 * time.Second
 
+const remoteCertExpiryWarningWindow = 30 * 24 * time.Hour
+
 func remoteDoctorAction(s *boundary, ctx context.Context, cmd *urfave.Command) error {
 	resources := cmd.StringSlice("resource")
 	if len(resources) > 1 {
@@ -153,13 +156,7 @@ func remoteDoctorAction(s *boundary, ctx context.Context, cmd *urfave.Command) e
 		appendMetadataFailure(add, backend, metadataErr)
 	} else {
 		add("remote.reachability", "ok", "remote endpoint answered within the diagnostic deadline", "")
-		if backend.Profile.AllowInsecureHTTP {
-			add("remote.tls", "warn", "profile explicitly allows insecure HTTP; TLS and a leaf pin are not verified", "enroll again with an HTTPS invite artifact for fail-closed transport trust")
-		} else if backend.Profile.CertificateSHA256 != "" {
-			add("remote.tls", "ok", "HTTPS leaf certificate matches the configured pin", "")
-		} else {
-			add("remote.tls", "ok", "HTTPS certificate validation succeeded using system trust", "")
-		}
+		appendRemoteTLSCheck(add, backend, metadata.PeerCertificate)
 		add("remote.protocol", "ok", "server speaks worklease-http/1", "")
 		if backend.Profile.AuthorityID == "" || backend.Profile.RestoreID == "" {
 			add("remote.metadata", "fail", "selected profile does not pin both authority and restore identities", "enroll this profile again with worklease enroll --invite-file FILE")
@@ -254,13 +251,7 @@ func appendMetadataFailure(add func(string, string, string, string), backend *au
 		add("remote.tls", "fail", "TLS or configured leaf-certificate pin verification failed", "verify the endpoint hostname and securely replace the profile only if the server certificate intentionally changed")
 	case "protocol", "identity":
 		add("remote.reachability", "ok", "remote endpoint answered within the diagnostic deadline", "")
-		if backend.Profile.AllowInsecureHTTP {
-			add("remote.tls", "warn", "profile explicitly allows insecure HTTP; TLS and a leaf pin are not verified", "enroll again with an HTTPS invite artifact for fail-closed transport trust")
-		} else if backend.Profile.CertificateSHA256 != "" {
-			add("remote.tls", "ok", "HTTPS leaf certificate matches the configured pin", "")
-		} else {
-			add("remote.tls", "ok", "HTTPS certificate validation succeeded using system trust", "")
-		}
+		appendRemoteTLSCheck(add, backend, nil)
 	default:
 		add("remote.reachability", "fail", "the remote endpoint could not be reached or decoded", "verify the selected profile endpoint and worklease serve status")
 		add("remote.tls", "warn", "TLS and leaf pin were not verified", "fix reachability first")
@@ -277,6 +268,51 @@ func appendMetadataFailure(add func(string, string, string, string), backend *au
 		metadataDetail, metadataHint = "remote authority identity does not match the selected profile", "replace the profile only after independently verifying the authority identity"
 	}
 	add("remote.metadata", "fail", metadataDetail, metadataHint)
+}
+
+func appendRemoteTLSCheck(add func(string, string, string, string), backend *authorityContext, cert *authority.PeerCertificate) {
+	if backend.Profile.AllowInsecureHTTP {
+		add("remote.tls", "warn", "profile explicitly allows insecure HTTP; TLS and a leaf pin are not verified", "enroll again with an HTTPS invite artifact for fail-closed transport trust")
+		return
+	}
+	var detail, hint string
+	if backend.Profile.CertificateSHA256 != "" {
+		if cert != nil && backend.Profile.NextCertificateSHA256 != "" && cert.SHA256 == backend.Profile.NextCertificateSHA256 {
+			detail = "HTTPS leaf certificate matches the staged secondary pin"
+			hint = fmt.Sprintf("run worklease profile trust %s --promote-next once rotation is complete", backend.ProfileName)
+		} else {
+			detail = "HTTPS leaf certificate matches the configured pin"
+		}
+	} else {
+		detail = "HTTPS certificate validation succeeded using system trust"
+	}
+	if cert == nil || cert.NotAfter.IsZero() {
+		add("remote.tls", "ok", detail, hint)
+		return
+	}
+	expiresAt := cert.NotAfter.UTC().Format(time.RFC3339)
+	remaining := cert.NotAfter.Sub(time.Now().UTC())
+	if remaining <= remoteCertExpiryWarningWindow {
+		days := int(remaining / (24 * time.Hour))
+		var window string
+		switch {
+		case remaining <= 0:
+			window = "expired"
+		case days >= 1:
+			window = fmt.Sprintf("expires in %dd (%s)", days, expiresAt)
+		default:
+			hours := max(int(remaining/time.Hour), 1)
+			window = fmt.Sprintf("expires in %dh (%s)", hours, expiresAt)
+		}
+		if backend.Profile.CertificateSHA256 != "" {
+			hint = fmt.Sprintf("stage the replacement pin with worklease profile trust %s --next-certificate-sha256 HEX before rotating the server certificate", backend.ProfileName)
+		} else {
+			hint = "renew the server TLS certificate before expiry"
+		}
+		add("remote.tls", "warn", fmt.Sprintf("%s; certificate %s", detail, window), hint)
+		return
+	}
+	add("remote.tls", "ok", fmt.Sprintf("%s (expires %s)", detail, expiresAt), hint)
 }
 
 func appendAuthenticationFailure(add func(string, string, string, string), err error) {

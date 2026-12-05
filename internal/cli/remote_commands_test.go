@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1380,4 +1382,106 @@ func TestRemoteRunMaxHold(t *testing.T) {
 			t.Fatalf("run default maxHoldMicros = %d, want %d", *captured, (30 * time.Minute).Microseconds())
 		}
 	})
+}
+
+func TestRemoteDoctorReportsUpcomingCertificateExpiryAndSecondaryPin(t *testing.T) {
+	clearWorkleaseEnvironment(t)
+	configRoot := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", configRoot)
+	authorityID, restoreID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	now := time.Now().UTC()
+
+	expiringPEM, expiringKeyPEM, _, err := generateGuidedCertificateAt("127.0.0.1", now, 7*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiringPair, err := tls.X509KeyPair(expiringPEM, expiringKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiringLeafs, err := certificatesFromPEM(expiringPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiringPin := certificateFingerprint(expiringLeafs[0])
+
+	freshPEM, freshKeyPEM, _, err := generateGuidedCertificateAt("127.0.0.1", now, 90*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshPair, err := tls.X509KeyPair(freshPEM, freshKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshLeafs, err := certificatesFromPEM(freshPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshPin := certificateFingerprint(freshLeafs[0])
+
+	var mu sync.Mutex
+	active := &expiringPair
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		ts := time.Now().UTC().Format(time.RFC3339Nano)
+		switch r.URL.Path {
+		case "/.well-known/worklease":
+			fmt.Fprintf(w, `{"ok":true,"protocolVersion":"worklease-http/1","authorityId":"%s","restoreId":"%s","authorityTime":%q,"result":{"supportedProtocolVersions":["worklease-http/1"],"admittedPrefixes":["coordination:"]}}`, authorityID, restoreID, ts)
+		case "/v1/installations/self":
+			fmt.Fprintf(w, `{"ok":true,"protocolVersion":"worklease-http/1","authorityId":"%s","restoreId":"%s","authorityTime":%q,"result":{"role":"write"}}`, authorityID, restoreID, ts)
+		default:
+			t.Fatalf("unexpected route %s", r.URL.Path)
+		}
+	}))
+	srv.Listener = tls.NewListener(srv.Listener, &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return active, nil
+		},
+	})
+	srv.Start()
+	srv.URL = "https://" + srv.Listener.Addr().String()
+	t.Cleanup(srv.Close)
+
+	paths := config.UserProfilePaths(os.Getenv)
+	credPath := filepath.Join(configRoot, "worklease", "credentials", "rotating")
+	if err := handle.StoreCredential(credPath, strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	profile := config.Profile{
+		Name:              "rotating",
+		Endpoint:          srv.URL,
+		AuthorityID:       authorityID,
+		RestoreID:         restoreID,
+		CertificateSHA256: expiringPin,
+		Credential:        config.CredentialDescriptor{Path: credPath},
+	}
+	if err := config.SaveProfiles(paths, []config.Profile{profile}, "rotating"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Short-lived primary certificate triggers a clean warning without failing doctor.
+	out, err := runRemoteCLI(t, "doctor", "--profile", "rotating", "--home", t.TempDir(), "--json")
+	if err != nil {
+		t.Fatalf("doctor expiring cert err=%v output=%s", err, out)
+	}
+	if !strings.Contains(out, `"id":"remote.tls","status":"warn"`) || !strings.Contains(out, "expires in") || !strings.Contains(out, "--next-certificate-sha256") {
+		t.Fatalf("doctor missing expiry warning: %s", out)
+	}
+
+	// Stage secondary pin via CLI, rotate server cert, and rerun doctor.
+	if out, err := runRemoteCLI(t, "profile", "trust", "rotating", "--next-certificate-sha256", freshPin); err != nil {
+		t.Fatalf("profile trust stage err=%v output=%s", err, out)
+	}
+	mu.Lock()
+	active = &freshPair
+	mu.Unlock()
+	out, err = runRemoteCLI(t, "doctor", "--profile", "rotating", "--home", t.TempDir(), "--json")
+	if err != nil {
+		t.Fatalf("doctor rotated cert err=%v output=%s", err, out)
+	}
+	if !strings.Contains(out, `"id":"remote.tls","status":"ok"`) || !strings.Contains(out, "staged secondary pin") || !strings.Contains(out, "--promote-next") {
+		t.Fatalf("doctor missing secondary pin status/hint: %s", out)
+	}
 }

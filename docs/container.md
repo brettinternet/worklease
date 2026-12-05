@@ -141,6 +141,30 @@ docker run --detach --name worklease --restart unless-stopped \
   --log-format json --metrics-listen 0.0.0.0:9090
 ```
 
+### Rotating pinned TLS certificates
+
+`worklease doctor` warns when a pinned server certificate expires within 30
+days. Rotate the certificate in `/etc/worklease` without re-enrolling clients:
+
+1. **Stage the replacement leaf pin on every client** before swapping the
+   mounted certificate:
+
+   ```sh
+   worklease profile trust NAME --next-certificate-sha256 NEW_SHA256_HEX
+   ```
+2. **Replace the TLS certificate and key in `/etc/worklease`** (keeping mode
+   `0600` and owner `65532:65532`) and restart the `worklease` container.
+   Confirm with `worklease doctor --profile NAME`.
+3. **Promote the replacement pin on every client** (or run
+   `worklease profile trust NAME --clear-next` if rolling back):
+
+   ```sh
+   worklease profile trust NAME --promote-next
+   ```
+
+See [Rotating pinned TLS certificates](remote-claim-authority.md#rotating-pinned-tls-certificates)
+for full trust and pending-request recovery details.
+
 ## Backup and upgrade
 
 A restart or stop-before-start image upgrade reuses the mounted home unchanged.

@@ -187,7 +187,7 @@ func mutateClaimsHandle(ctx context.Context, backend *authorityContext, preview 
 			return lease.ClaimView{}, fmt.Errorf("selected authority unavailable: %w", err)
 		}
 		profile, ok := profiles[backend.ProfileName]
-		if !ok || profile.AuthorityID != backend.Profile.AuthorityID || profile.RestoreID != backend.Profile.RestoreID || profile.Endpoint != backend.Profile.Endpoint || profile.CertificateSHA256 != backend.Profile.CertificateSHA256 {
+		if !ok || profile.AuthorityID != backend.Profile.AuthorityID || profile.RestoreID != backend.Profile.RestoreID || profile.Endpoint != backend.Profile.Endpoint || profile.CertificateSHA256 != backend.Profile.CertificateSHA256 || profile.NextCertificateSHA256 != backend.Profile.NextCertificateSHA256 {
 			return lease.ClaimView{}, errors.New("selected authority profile changed since preview")
 		}
 	}

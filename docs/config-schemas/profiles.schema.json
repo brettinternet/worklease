@@ -16,6 +16,7 @@
           "authorityId": {"type": "string", "pattern": "^([0-9a-f]{32})?$"},
           "restoreId": {"type": "string", "pattern": "^([0-9a-f]{32})?$"},
           "certificateSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "nextCertificateSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "allowInsecureHTTP": {"type": "boolean"},
           "credential": {
             "type": "object",

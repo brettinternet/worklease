@@ -269,6 +269,7 @@ advanced profile commands are:
 worklease profile add NAME --endpoint URL --authority-id ID [--certificate-sha256 HEX] [--allow-insecure-http]
 worklease profile list                         # alias: profile ls
 worklease profile show NAME
+worklease profile trust NAME (--next-certificate-sha256 HEX | --promote-next | --clear-next)
 worklease profile remove NAME
 worklease profile default NAME
 worklease profile bind NAME [--cwd DIR]          # alias: profile use; applies to all repository worktrees
@@ -593,6 +594,35 @@ Future capabilities need demonstrated demand or evidence:
 | Browser/control plane | Deployment demand justifies a separate authenticated surface. |
 | Multi-namespace serving | Demand justifies isolated routing, locks, credentials, and load. |
 | Postgres or replicas | Measured throughput/durability needs justify backend conformance and failover evidence. Fencing counters also need an enforcing consumer. |
+
+## Rotating pinned TLS certificates
+
+Pinned HTTPS profiles accept an optional secondary leaf pin
+(`nextCertificateSha256`) alongside the primary `certificateSha256`. Both pins
+are verified in constant time while preserving validity-window and hostname SAN
+checks. `worklease doctor` warns when the presented leaf certificate expires
+within 30 days.
+
+Rotate a pinned server certificate without re-enrolling clients or dropping
+pending-request recovery:
+
+1. **Stage the replacement pin on every client** before changing the server
+   certificate (does not touch installation credentials):
+
+   ```text
+   worklease profile trust NAME --next-certificate-sha256 NEW_SHA256_HEX
+   ```
+
+   Clients now trust both the current and replacement leaf certificates.
+2. **Replace the server certificate and restart (or reload) `worklease serve`.**
+   Verify with `worklease doctor --profile NAME`; `remote.tls` confirms the
+   staged secondary pin matched.
+3. **Promote the new pin on every client** once the server is serving the
+   replacement certificate (or clear it with `--clear-next` if rolling back):
+
+   ```text
+   worklease profile trust NAME --promote-next
+   ```
 
 ## Evidence and release artifacts
 

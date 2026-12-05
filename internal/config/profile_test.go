@@ -201,6 +201,75 @@ func TestLowerHexOfLength(t *testing.T) {
 	}
 }
 
+func TestProfileSecondaryCertificatePinValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	paths := ProfilePaths{Profiles: filepath.Join(dir, "profiles.yaml")}
+	cred := CredentialDescriptor{Path: filepath.Join(dir, "cred")}
+	primary := strings.Repeat("a", 64)
+	secondary := strings.Repeat("b", 64)
+
+	valid := Profile{
+		Name:                  "team",
+		Endpoint:              "https://authority.example:8443",
+		AuthorityID:           strings.Repeat("1", 32),
+		RestoreID:             strings.Repeat("2", 32),
+		CertificateSHA256:     primary,
+		NextCertificateSHA256: secondary,
+		Credential:            cred,
+	}
+	if err := SaveProfiles(paths, []Profile{valid}, "team"); err != nil {
+		t.Fatalf("SaveProfiles valid secondary pin: %v", err)
+	}
+	loaded, _, err := LoadProfiles(paths)
+	if err != nil {
+		t.Fatalf("LoadProfiles: %v", err)
+	}
+	if loaded["team"].NextCertificateSHA256 != secondary {
+		t.Fatalf("loaded nextCertificateSha256 = %q, want %q", loaded["team"].NextCertificateSHA256, secondary)
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(*Profile)
+		wantErr string
+	}{
+		{
+			name:    "requires primary pin",
+			mutate:  func(p *Profile) { p.CertificateSHA256 = "" },
+			wantErr: "requires a primary certificate pin",
+		},
+		{
+			name:    "rejects uppercase hex",
+			mutate:  func(p *Profile) { p.NextCertificateSHA256 = strings.Repeat("B", 64) },
+			wantErr: "64 lowercase hexadecimal",
+		},
+		{
+			name:    "rejects short hex",
+			mutate:  func(p *Profile) { p.NextCertificateSHA256 = "abcd" },
+			wantErr: "64 lowercase hexadecimal",
+		},
+		{
+			name: "rejects http",
+			mutate: func(p *Profile) {
+				p.Endpoint = "http://authority.example:8080"
+				p.AllowInsecureHTTP = true
+			},
+			wantErr: "requires HTTPS",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := valid
+			tc.mutate(&p)
+			err := validateProfile(p)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validateProfile err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // rootedPath makes a slash path absolute on the current platform.
 func rootedPath(path string) string {
 	rooted, err := filepath.Abs(filepath.FromSlash(path))

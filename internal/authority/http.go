@@ -64,12 +64,19 @@ type RequestSpec struct {
 	PreviousRevision       int64
 	PreviousExpiresAt      time.Time
 }
+type PeerCertificate struct {
+	SHA256    string
+	NotBefore time.Time
+	NotAfter  time.Time
+}
+
 type Response struct {
-	AuthorityID   string
-	RestoreID     string
-	AuthorityTime time.Time
-	Result        json.RawMessage
-	Metadata      *MetadataResult
+	AuthorityID     string
+	RestoreID       string
+	AuthorityTime   time.Time
+	Result          json.RawMessage
+	Metadata        *MetadataResult
+	PeerCertificate *PeerCertificate
 }
 
 type MetadataResult struct {
@@ -420,9 +427,19 @@ func routeForHandleKind(kind string) (string, string, bool) {
 	}
 }
 
+func (c *HTTPClient) profilePinMatches(pin string) bool {
+	if pin == "" {
+		return c.profile.CertificateSHA256 == "" && c.profile.NextCertificateSHA256 == ""
+	}
+	if c.profile.CertificateSHA256 == "" {
+		return false
+	}
+	return pin == c.profile.CertificateSHA256 || (c.profile.NextCertificateSHA256 != "" && pin == c.profile.NextCertificateSHA256)
+}
+
 // ReplayHandle retries the exact request retained in a named remote handle.
 func (c *HTTPClient) pendingTrustMatches(p PendingRequest) bool {
-	return p.Endpoint != "" && p.Endpoint == c.profile.Endpoint && p.CertificateSHA256 == c.profile.CertificateSHA256 && p.AuthorityID == c.profile.AuthorityID && p.ExpectedRestoreID == c.profile.RestoreID
+	return p.Endpoint != "" && p.Endpoint == c.profile.Endpoint && c.profilePinMatches(p.CertificateSHA256) && p.AuthorityID == c.profile.AuthorityID && p.ExpectedRestoreID == c.profile.RestoreID
 }
 
 func (c *HTTPClient) ReplayHandle(ctx context.Context, path string) (Response, error) {
@@ -607,7 +624,7 @@ func (c *HTTPClient) ReplayEnrollment(ctx context.Context, id, invite string, pr
 		c.profile.AuthorityID, c.profile.RestoreID = p.AuthorityID, p.ExpectedRestoreID
 		metadataVerified = true
 	}
-	if p.Endpoint != c.profile.Endpoint || p.CertificateSHA256 != c.profile.CertificateSHA256 || p.AuthorityID != c.profile.AuthorityID {
+	if p.Endpoint != c.profile.Endpoint || !c.profilePinMatches(p.CertificateSHA256) || p.AuthorityID != c.profile.AuthorityID {
 		return config.Profile{}, lease.EnrollResult{}, reason.New(reason.ReasonAuthorityMismatch, "pending enrollment trust does not match profile")
 	}
 	if c.profile.RestoreID != "" && p.ExpectedRestoreID != c.profile.RestoreID {
@@ -803,6 +820,16 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body []byte, s
 	if err := c.clock.Sample(e.AuthorityTime, sent, received); err != nil {
 		return Response{}, reason.New(reason.ReasonClockRegression, "authority time sample is invalid")
 	}
+	var peerCert *PeerCertificate
+	if res.TLS != nil && len(res.TLS.PeerCertificates) > 0 {
+		leaf := res.TLS.PeerCertificates[0]
+		digest := sha256.Sum256(leaf.Raw)
+		peerCert = &PeerCertificate{
+			SHA256:    hex.EncodeToString(digest[:]),
+			NotBefore: leaf.NotBefore.UTC(),
+			NotAfter:  leaf.NotAfter.UTC(),
+		}
+	}
 	if !e.OK {
 		if e.Error == nil || e.Error.Reason == "" {
 			return Response{}, reason.Invalid("remote error envelope is invalid")
@@ -833,9 +860,9 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body []byte, s
 				}
 			}
 		}
-		return Response{AuthorityID: e.AuthorityID, RestoreID: e.RestoreID, AuthorityTime: e.AuthorityTime}, remoteErr
+		return Response{AuthorityID: e.AuthorityID, RestoreID: e.RestoreID, AuthorityTime: e.AuthorityTime, PeerCertificate: peerCert}, remoteErr
 	}
-	return Response{AuthorityID: e.AuthorityID, RestoreID: e.RestoreID, AuthorityTime: e.AuthorityTime, Result: e.Result}, nil
+	return Response{AuthorityID: e.AuthorityID, RestoreID: e.RestoreID, AuthorityTime: e.AuthorityTime, Result: e.Result, PeerCertificate: peerCert}, nil
 }
 
 // boundedRemoteHolder admits only the redacted holder projection emitted by
@@ -994,12 +1021,21 @@ func validateProfileForClient(p config.Profile) error { // config validation is 
 	if p.CertificateSHA256 != "" && (!hex64(p.CertificateSHA256) || u.Scheme != "https") {
 		return reason.New(reason.ReasonConfigInvalid, "profile certificate pin requires HTTPS and 64 lowercase hexadecimal characters")
 	}
+	if p.NextCertificateSHA256 != "" {
+		if p.CertificateSHA256 == "" {
+			return reason.New(reason.ReasonConfigInvalid, "profile secondary certificate pin requires a primary certificate pin")
+		}
+		if !hex64(p.NextCertificateSHA256) || u.Scheme != "https" {
+			return reason.New(reason.ReasonConfigInvalid, "profile secondary certificate pin requires HTTPS and 64 lowercase hexadecimal characters")
+		}
+	}
 	return nil
 }
 
-// withCertificatePin makes the pinned leaf the TLS trust root. Hostname/IP
-// and validity checks remain explicit because pinned deployments commonly use
-// a private or self-signed certificate.
+// withCertificatePin makes the pinned leaf (and optional staged secondary
+// leaf during rotation) the TLS trust root. Hostname/IP and validity checks
+// remain explicit because pinned deployments commonly use a private or
+// self-signed certificate.
 func withCertificatePin(profile config.Profile, transport http.RoundTripper) (http.RoundTripper, error) {
 	if profile.CertificateSHA256 == "" || !strings.HasPrefix(strings.ToLower(profile.Endpoint), "https://") {
 		return transport, nil
@@ -1020,12 +1056,12 @@ func withCertificatePin(profile config.Profile, transport http.RoundTripper) (ht
 		tlsConfig = tlsConfig.Clone()
 	}
 	tlsConfig.InsecureSkipVerify = true // certificate pin is the configured trust root
-	tlsConfig.VerifyConnection = certificatePinVerifier(profile.Endpoint, profile.CertificateSHA256)
+	tlsConfig.VerifyConnection = certificatePinVerifier(profile.Endpoint, profile.CertificateSHA256, profile.NextCertificateSHA256)
 	clone.TLSClientConfig = tlsConfig
 	return clone, nil
 }
 
-func certificatePinVerifier(endpoint, expected string) func(tls.ConnectionState) error {
+func certificatePinVerifier(endpoint string, pins ...string) func(tls.ConnectionState) error {
 	u, _ := url.Parse(endpoint)
 	host := u.Hostname()
 	return func(state tls.ConnectionState) error {
@@ -1041,8 +1077,17 @@ func certificatePinVerifier(endpoint, expected string) func(tls.ConnectionState)
 			return reason.New(reason.ReasonAuthorityMismatch, "remote certificate does not match endpoint hostname")
 		}
 		digest := sha256.Sum256(leaf.Raw)
-		decoded, err := hex.DecodeString(expected)
-		if err != nil || len(decoded) != sha256.Size || subtle.ConstantTimeCompare(digest[:], decoded) != 1 {
+		matched := 0
+		for _, expected := range pins {
+			if expected == "" {
+				continue
+			}
+			decoded, err := hex.DecodeString(expected)
+			if err == nil && len(decoded) == sha256.Size {
+				matched |= subtle.ConstantTimeCompare(digest[:], decoded)
+			}
+		}
+		if matched != 1 {
 			return reason.New(reason.ReasonAuthorityMismatch, "remote certificate does not match pinned certificate")
 		}
 		return nil
@@ -1120,7 +1165,7 @@ func (c *HTTPClient) activateEnrollment(id string, response Response, profilePat
 	if !validID(enrolled.InstallationID) || (enrolled.Role != "read" && enrolled.Role != "write" && enrolled.Role != "admin") || enrolled.EnrolledAt.IsZero() {
 		return config.Profile{}, lease.EnrollResult{}, reason.Invalid("remote enrollment result is invalid")
 	}
-	out := config.Profile{Name: c.profile.Name, Endpoint: c.profile.Endpoint, AuthorityID: c.profile.AuthorityID, RestoreID: c.profile.RestoreID, CertificateSHA256: c.profile.CertificateSHA256, AllowInsecureHTTP: c.profile.AllowInsecureHTTP, Credential: c.profile.Credential}
+	out := config.Profile{Name: c.profile.Name, Endpoint: c.profile.Endpoint, AuthorityID: c.profile.AuthorityID, RestoreID: c.profile.RestoreID, CertificateSHA256: c.profile.CertificateSHA256, NextCertificateSHA256: c.profile.NextCertificateSHA256, AllowInsecureHTTP: c.profile.AllowInsecureHTTP, Credential: c.profile.Credential}
 	if profilePath.Profiles == "" {
 		return config.Profile{}, lease.EnrollResult{}, reason.New(reason.ReasonStorageFailure, "profile activation path is required")
 	}

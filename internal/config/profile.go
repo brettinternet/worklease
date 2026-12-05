@@ -22,13 +22,14 @@ type CredentialDescriptor struct {
 }
 
 type Profile struct {
-	Name              string               `yaml:"name" json:"name"`
-	Endpoint          string               `yaml:"endpoint" json:"endpoint"`
-	AuthorityID       string               `yaml:"authorityId" json:"authorityId"`
-	RestoreID         string               `yaml:"restoreId" json:"restoreId"`
-	CertificateSHA256 string               `yaml:"certificateSha256,omitempty" json:"certificateSha256,omitempty"`
-	AllowInsecureHTTP bool                 `yaml:"allowInsecureHTTP,omitempty" json:"allowInsecureHTTP,omitempty"`
-	Credential        CredentialDescriptor `yaml:"credential" json:"credential"`
+	Name                  string               `yaml:"name" json:"name"`
+	Endpoint              string               `yaml:"endpoint" json:"endpoint"`
+	AuthorityID           string               `yaml:"authorityId" json:"authorityId"`
+	RestoreID             string               `yaml:"restoreId" json:"restoreId"`
+	CertificateSHA256     string               `yaml:"certificateSha256,omitempty" json:"certificateSha256,omitempty"`
+	NextCertificateSHA256 string               `yaml:"nextCertificateSha256,omitempty" json:"nextCertificateSha256,omitempty"`
+	AllowInsecureHTTP     bool                 `yaml:"allowInsecureHTTP,omitempty" json:"allowInsecureHTTP,omitempty"`
+	Credential            CredentialDescriptor `yaml:"credential" json:"credential"`
 }
 
 const LocalProfileName = "local"
@@ -259,6 +260,14 @@ func validateProfile(p Profile) error {
 	}
 	if p.CertificateSHA256 != "" && (!lowerHexOfLength(p.CertificateSHA256, 64) || u.Scheme != "https") {
 		return fmt.Errorf("profile certificate pin requires HTTPS and 64 lowercase hexadecimal characters")
+	}
+	if p.NextCertificateSHA256 != "" {
+		if p.CertificateSHA256 == "" {
+			return fmt.Errorf("profile secondary certificate pin requires a primary certificate pin")
+		}
+		if !lowerHexOfLength(p.NextCertificateSHA256, 64) || u.Scheme != "https" {
+			return fmt.Errorf("profile secondary certificate pin requires HTTPS and 64 lowercase hexadecimal characters")
+		}
 	}
 	if p.Credential.Path == "" || !filepath.IsAbs(p.Credential.Path) {
 		return fmt.Errorf("credential path must be absolute")

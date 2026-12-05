@@ -35,6 +35,11 @@ func profileCommands(s *boundary) []*urfave.Command {
 	list := leaf("list", "list trusted remote authority profiles and built-in local", "", "The built-in local selection is shown separately from persisted remote profiles.", nil, profileListAction(s))
 	list.Aliases = []string{"ls"}
 	show := leaf("show", "show one trusted remote authority profile", "[NAME]", "Without NAME, normal profile selection precedence chooses the profile and the selecting rule is reported.", nil, profileShowAction(s))
+	trust := leaf("trust", "stage, promote, or clear a secondary pinned TLS certificate", "NAME (--next-certificate-sha256 HEX | --promote-next | --clear-next)", "NAME is required; updates pinned TLS trust without re-enrolling or touching credentials.", []urfave.Flag{
+		&urfave.StringFlag{Name: "next-certificate-sha256", Usage: "stage secondary DER leaf certificate SHA-256 `HEX`"},
+		&urfave.BoolFlag{Name: "promote-next", Usage: "promote the staged secondary certificate pin to primary"},
+		&urfave.BoolFlag{Name: "clear-next", Usage: "clear the staged secondary certificate pin"},
+	}, profileTrustAction(s))
 	remove := leaf("remove", "remove one trusted remote authority profile", "NAME", "NAME is required; the built-in local selection cannot be removed.", nil, profileRemoveAction(s))
 	def := leaf("default", "show or select the default authority profile", "[NAME]", "Without NAME, reports the configured default (including local) or that no default is configured.", nil, profileDefaultAction(s))
 	bind := leaf("bind", "bind this repository's worktrees to an authority profile", "NAME [--cwd DIR]", "NAME is required; local binds every worktree to the built-in authority. A targeted legacy worktree binding is removed. Alias: use.", []urfave.Flag{&urfave.StringFlag{Name: "cwd", Usage: "checkout `DIR` to bind"}}, profileBindAction(s, false))
@@ -42,9 +47,9 @@ func profileCommands(s *boundary) []*urfave.Command {
 	unbind := leaf("unbind", "remove this repository's authority binding", "[--cwd DIR]", "This command takes no profile NAME. A targeted legacy worktree binding is removed. Alias: unuse.", []urfave.Flag{&urfave.StringFlag{Name: "cwd", Usage: "checkout `DIR` to unbind"}}, profileBindAction(s, true))
 	unbind.Aliases = []string{"unuse"}
 	profile := &urfave.Command{
-		Name: "profile", Usage: "manage authority profiles", UsageText: "worklease profile <add|list|show|remove|default|bind|unbind>",
+		Name: "profile", Usage: "manage authority profiles", UsageText: "worklease profile <add|list|show|trust|remove|default|bind|unbind>",
 		Description: "Manage owner-private remote authority profiles and checkout bindings. A Git checkout binding applies to every worktree in the repository. Selection precedence is --profile, WORKLEASE_PROFILE, repository binding, user default, then implicit local. Selecting local explicitly stops fallback without creating a remote profile; --local instead forces local and conflicts with any profile flag or environment selection. Binding or unbinding from a linked worktree changes the repository binding and removes that worktree's legacy override. Conflicting legacy worktree bindings fail closed and require manual reconciliation in the owner-private bindings file. A persisted remote profile named local must be renamed manually together with its default and binding references while retaining its credential path.\n\nExamples:\n  worklease profile list",
-		Commands:    []*urfave.Command{add, list, show, remove, def, bind, unbind},
+		Commands:    []*urfave.Command{add, list, show, trust, remove, def, bind, unbind},
 		OnUsageError: func(_ context.Context, cmd *urfave.Command, err error, _ bool) error {
 			return s.handle(cmd, reason.Invalid(err.Error()))
 		},
@@ -207,6 +212,82 @@ func profileShowAction(s *boundary) func(context.Context, *urfave.Command) error
 			return s.handle(cmd, reason.New(reason.ReasonConfigMissing, "profile is not defined"))
 		}
 		return writeProfileResult(s, cmd, "profile-show", p)
+	}
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !(s[i] >= '0' && s[i] <= '9' || s[i] >= 'a' && s[i] <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func profileTrustAction(s *boundary) func(context.Context, *urfave.Command) error {
+	return func(_ context.Context, cmd *urfave.Command) error {
+		name, err := profileNameArg(cmd)
+		if err != nil {
+			return s.handle(cmd, err)
+		}
+		if name == config.LocalProfileName {
+			return s.handle(cmd, reason.New(reason.ReasonConfigInvalid, "profile name \"local\" is reserved for the built-in local authority and has no TLS pin"))
+		}
+		stageSet := cmd.IsSet("next-certificate-sha256")
+		promoteSet := cmd.Bool("promote-next")
+		clearSet := cmd.Bool("clear-next")
+		actions := 0
+		if stageSet {
+			actions++
+		}
+		if promoteSet {
+			actions++
+		}
+		if clearSet {
+			actions++
+		}
+		if actions != 1 {
+			return s.handle(cmd, reason.Invalid("profile trust requires exactly one of --next-certificate-sha256, --promote-next, or --clear-next"))
+		}
+		paths := config.UserProfilePaths(os.Getenv)
+		profiles, defaultName, err := config.LoadProfiles(paths)
+		if err != nil {
+			return s.handle(cmd, reason.New(reason.ReasonConfigInvalid, err.Error()))
+		}
+		profile, ok := profiles[name]
+		if !ok {
+			return s.handle(cmd, reason.New(reason.ReasonConfigMissing, "profile is not defined"))
+		}
+		if profile.AllowInsecureHTTP || !strings.HasPrefix(strings.ToLower(profile.Endpoint), "https://") || profile.CertificateSHA256 == "" {
+			return s.handle(cmd, reason.New(reason.ReasonConfigInvalid, "profile trust rotation requires an HTTPS profile with a primary certificate pin"))
+		}
+		switch {
+		case stageSet:
+			next := strings.TrimSpace(cmd.String("next-certificate-sha256"))
+			if !isLowerHex64(next) {
+				return s.handle(cmd, reason.New(reason.ReasonConfigInvalid, "profile secondary certificate pin requires HTTPS and 64 lowercase hexadecimal characters"))
+			}
+			if next == profile.CertificateSHA256 {
+				return s.handle(cmd, reason.Invalid("secondary certificate pin must differ from primary certificate pin"))
+			}
+			profile.NextCertificateSHA256 = next
+		case promoteSet:
+			if profile.NextCertificateSHA256 == "" {
+				return s.handle(cmd, reason.New(reason.ReasonConfigInvalid, "no secondary certificate pin is staged to promote"))
+			}
+			profile.CertificateSHA256 = profile.NextCertificateSHA256
+			profile.NextCertificateSHA256 = ""
+		case clearSet:
+			profile.NextCertificateSHA256 = ""
+		}
+		profiles[name] = profile
+		if err := saveProfileMap(paths, profiles, defaultName); err != nil {
+			return s.handle(cmd, reason.New(reason.ReasonStorageFailure, err.Error()))
+		}
+		return writeProfileResult(s, cmd, "profile-trust", profile)
 	}
 }
 func profileRemoveAction(s *boundary) func(context.Context, *urfave.Command) error {

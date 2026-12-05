@@ -336,3 +336,118 @@ func TestProfileCommandHelpDocumentsNameArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileTrustStagesPromotesAndClearsSecondaryPinWithoutTouchingCredentials(t *testing.T) {
+	primary := strings.Repeat("c", 64)
+	secondary := strings.Repeat("d", 64)
+	p := testProfile("team")
+	p.CertificateSHA256 = primary
+	httpProfile := testProfile("insecure")
+	httpProfile.Endpoint = "http://insecure.example.com:8080"
+	httpProfile.AllowInsecureHTTP = true
+	httpProfile.CertificateSHA256 = ""
+	unpinnedProfile := testProfile("unpinned")
+	unpinnedProfile.CertificateSHA256 = ""
+	saveTestProfiles(t, []config.Profile{p, httpProfile, unpinnedProfile}, "team")
+
+	paths := config.UserProfilePaths(nil)
+	profiles, _, err := config.LoadProfiles(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credPath := profiles["team"].Credential.Path
+	if err := handle.StoreCredential(credPath, strings.Repeat("e", 64)); err != nil {
+		t.Fatal(err)
+	}
+	credInfoBefore, err := os.Stat(credPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage secondary pin.
+	out, err := runProfileCLI(t, "--json", "profile", "trust", "team", "--next-certificate-sha256", secondary)
+	if err != nil {
+		t.Fatalf("stage secondary pin: %v output=%s", err, out)
+	}
+	var env struct {
+		OK      bool `json:"ok"`
+		Profile struct {
+			Name                  string `json:"name"`
+			CertificateSHA256     string `json:"certificateSha256"`
+			NextCertificateSHA256 string `json:"nextCertificateSha256"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || !env.OK {
+		t.Fatalf("decode stage output: %v output=%s", err, out)
+	}
+	if env.Profile.CertificateSHA256 != primary || env.Profile.NextCertificateSHA256 != secondary {
+		t.Fatalf("staged profile = %+v", env.Profile)
+	}
+
+	// Clear secondary pin.
+	out, err = runProfileCLI(t, "--json", "profile", "trust", "team", "--clear-next")
+	if err != nil {
+		t.Fatalf("clear secondary pin: %v output=%s", err, out)
+	}
+	env = struct {
+		OK      bool `json:"ok"`
+		Profile struct {
+			Name                  string `json:"name"`
+			CertificateSHA256     string `json:"certificateSha256"`
+			NextCertificateSHA256 string `json:"nextCertificateSha256"`
+		} `json:"profile"`
+	}{}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Profile.NextCertificateSHA256 != "" || env.Profile.CertificateSHA256 != primary {
+		t.Fatalf("cleared profile = %+v err=%v", env.Profile, err)
+	}
+
+	// Promote fails when nothing is staged.
+	if _, err := runProfileCLI(t, "--json", "profile", "trust", "team", "--promote-next"); err == nil {
+		t.Fatal("promote succeeded with no staged pin")
+	}
+
+	// Stage again and promote.
+	if _, err := runProfileCLI(t, "profile", "trust", "team", "--next-certificate-sha256", secondary); err != nil {
+		t.Fatalf("restage secondary pin: %v", err)
+	}
+	out, err = runProfileCLI(t, "--json", "profile", "trust", "team", "--promote-next")
+	if err != nil {
+		t.Fatalf("promote secondary pin: %v output=%s", err, out)
+	}
+	env = struct {
+		OK      bool `json:"ok"`
+		Profile struct {
+			Name                  string `json:"name"`
+			CertificateSHA256     string `json:"certificateSha256"`
+			NextCertificateSHA256 string `json:"nextCertificateSha256"`
+		} `json:"profile"`
+	}{}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.Profile.CertificateSHA256 != secondary || env.Profile.NextCertificateSHA256 != "" {
+		t.Fatalf("promoted profile = %+v err=%v", env.Profile, err)
+	}
+
+	// Credential file was never modified.
+	credAfter, err := handle.ReadCredential(credPath)
+	if err != nil || credAfter != strings.Repeat("e", 64) {
+		t.Fatalf("credential changed: %q err=%v", credAfter, err)
+	}
+	credInfoAfter, err := os.Stat(credPath)
+	if err != nil || !credInfoAfter.ModTime().Equal(credInfoBefore.ModTime()) {
+		t.Fatalf("credential file touched during profile trust updates")
+	}
+
+	// Invalid invocations fail closed.
+	for _, args := range [][]string{
+		{"profile", "trust", "local", "--clear-next"},
+		{"profile", "trust", "team"},
+		{"profile", "trust", "team", "--promote-next", "--clear-next"},
+		{"profile", "trust", "team", "--next-certificate-sha256", secondary},
+		{"profile", "trust", "team", "--next-certificate-sha256", strings.Repeat("F", 64)},
+		{"profile", "trust", "insecure", "--next-certificate-sha256", primary},
+		{"profile", "trust", "unpinned", "--next-certificate-sha256", primary},
+	} {
+		if _, err := runProfileCLI(t, args...); err == nil {
+			t.Fatalf("expected failure for args=%v", args)
+		}
+	}
+}

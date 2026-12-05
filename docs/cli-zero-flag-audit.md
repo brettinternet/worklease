@@ -46,6 +46,7 @@ local default, or reports the missing required input without guessing.
 | `profile add` | Report missing profile name/trust inputs | Performs bounded metadata discovery only when inputs are supplied |
 | `profile list` | List trusted profiles | Setup-free and local |
 | `profile show` | Show the selected contextual/default profile | Pass a name only to override profile selection |
+| `profile trust` | Report missing profile name and trust action | Updates pinned TLS trust only with an explicit profile name and single action flag |
 | `profile remove` | Report missing profile name | Destructive only with explicit name |
 | `profile default` | Show the current default profile | Changes default only with an explicit name |
 | `profile bind` | Report missing profile name | Binds current checkout only with explicit name |
