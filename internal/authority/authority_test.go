@@ -260,9 +260,15 @@ func TestMetadataDecodesOptionalPrefixesAndOldServers(t *testing.T) {
 	for _, test := range []struct {
 		name, result string
 		wantPrefixes bool
+		wantTTL      int64
+		wantHold     int64
+		wantErr      bool
 	}{
 		{name: "old server", result: `{}`, wantPrefixes: false},
-		{name: "prefixes", result: `{"authorityId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","restoreId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","supportedProtocolVersions":["worklease-http/1"],"authorityTime":"2026-01-01T00:00:00Z","admittedPrefixes":["coordination:"]}`, wantPrefixes: true},
+		{name: "prefixes only", result: `{"authorityId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","restoreId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","supportedProtocolVersions":["worklease-http/1"],"authorityTime":"2026-01-01T00:00:00Z","admittedPrefixes":["coordination:"]}`, wantPrefixes: true},
+		{name: "prefixes and bounds", result: `{"authorityId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","restoreId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","supportedProtocolVersions":["worklease-http/1"],"authorityTime":"2026-01-01T00:00:00Z","admittedPrefixes":["coordination:"],"maxTTLMicros":60000000,"maxHoldMicros":86400000000}`, wantPrefixes: true, wantTTL: 60000000, wantHold: 86400000000},
+		{name: "non-positive maxHoldMicros", result: `{"authorityId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","restoreId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","supportedProtocolVersions":["worklease-http/1"],"authorityTime":"2026-01-01T00:00:00Z","maxHoldMicros":0}`, wantErr: true},
+		{name: "negative maxTTLMicros", result: `{"authorityId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","restoreId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","supportedProtocolVersions":["worklease-http/1"],"authorityTime":"2026-01-01T00:00:00Z","maxTTLMicros":-1}`, wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c, err := NewHTTPClient(p, NewFilePendingStore(t.TempDir()), roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -272,8 +278,20 @@ func TestMetadataDecodesOptionalPrefixesAndOldServers(t *testing.T) {
 				t.Fatal(err)
 			}
 			metadata, err := c.Metadata(context.Background())
+			if test.wantErr {
+				if reason.As(err) == nil || reason.As(err).Reason != reason.ReasonInvalidArgument {
+					t.Fatalf("expected invalid-argument, got metadata=%#v err=%v", metadata.Metadata, err)
+				}
+				return
+			}
 			if err != nil || metadata.Metadata == nil || (metadata.Metadata.AdmittedPrefixes != nil) != test.wantPrefixes {
 				t.Fatalf("metadata=%#v err=%v", metadata.Metadata, err)
+			}
+			if (test.wantTTL > 0) != (metadata.Metadata.MaxTTLMicros != nil) || (test.wantTTL > 0 && *metadata.Metadata.MaxTTLMicros != test.wantTTL) {
+				t.Fatalf("maxTTLMicros=%v want=%d", metadata.Metadata.MaxTTLMicros, test.wantTTL)
+			}
+			if (test.wantHold > 0) != (metadata.Metadata.MaxHoldMicros != nil) || (test.wantHold > 0 && *metadata.Metadata.MaxHoldMicros != test.wantHold) {
+				t.Fatalf("maxHoldMicros=%v want=%d", metadata.Metadata.MaxHoldMicros, test.wantHold)
 			}
 		})
 	}

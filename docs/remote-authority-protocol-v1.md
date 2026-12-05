@@ -50,10 +50,12 @@ Content-Type: application/json; charset=utf-8   # requests with bodies
 
 A missing or unsupported protocol header returns HTTP 426 and an error envelope
 whose `details.supportedProtocolVersions` is exactly `["worklease-http/1"]`.
-The metadata result also reports that list and the configured delimiter-terminated
-`admittedPrefixes`. Clients must tolerate an absent prefix field from older
-servers and report admission as unavailable rather than inferring it. V1 accepts
-no version range.
+The metadata result also reports that list, the configured delimiter-terminated
+`admittedPrefixes`, and the configured `maxTTLMicros` and `maxHoldMicros`
+bounds. Clients must tolerate absent `admittedPrefixes`, `maxTTLMicros`, or
+`maxHoldMicros` fields from older servers (reporting prefix admission as
+unavailable rather than inferring it, and falling back to a 1h default hold when
+`maxHoldMicros` is omitted). V1 accepts no version range.
 
 Every Worklease application response, including errors and exact replay, is one
 of these JSON objects:
@@ -197,7 +199,7 @@ These are named typed extensions owned by the tasks in section 1:
 
 ```text
 MetadataResultV1 { authorityId, restoreId, supportedProtocolVersions[], authorityTime,
-                   admittedPrefixes[]? }
+                   admittedPrefixes[]?, maxTTLMicros?, maxHoldMicros? }
 InstallationSelfResultV1 { role }
 EnrollRequestV1 { protocolVersion, authorityId, expectedRestoreId, requestId,
                   requestNotAfter, installationId, label }

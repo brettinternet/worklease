@@ -269,7 +269,15 @@ func responseStatus(w http.ResponseWriter) int {
 func (s *Server) health(w http.ResponseWriter) { writeRaw(w, 200, []byte(`{"ok":true}`), 1024) }
 func (s *Server) metadata(w http.ResponseWriter) {
 	ctx := s.service.ResponseContext()
-	s.write(w, 200, map[string]any{"authorityId": ctx.AuthorityID, "restoreId": ctx.RestoreID, "supportedProtocolVersions": []string{ProtocolVersion}, "authorityTime": ctx.AuthorityTime, "admittedPrefixes": append([]string(nil), s.cfg.Prefixes...)}, 4000)
+	s.write(w, 200, map[string]any{
+		"authorityId":               ctx.AuthorityID,
+		"restoreId":                 ctx.RestoreID,
+		"supportedProtocolVersions": []string{ProtocolVersion},
+		"authorityTime":             ctx.AuthorityTime,
+		"admittedPrefixes":          append([]string(nil), s.cfg.Prefixes...),
+		"maxTTLMicros":              s.maxTTL.Microseconds(),
+		"maxHoldMicros":             s.maxHold.Microseconds(),
+	}, 4000)
 }
 func (s *Server) version(r *http.Request) bool {
 	return r.Header.Get("Worklease-Protocol-Version") == ProtocolVersion

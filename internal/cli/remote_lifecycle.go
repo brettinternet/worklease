@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/brettinternet/worklease/internal/authority"
 	"github.com/brettinternet/worklease/internal/handle"
 	"github.com/brettinternet/worklease/internal/lease"
 	"github.com/brettinternet/worklease/internal/reason"
@@ -78,10 +80,42 @@ func remoteTransfer(ctx context.Context, s *boundary, cmd *urfave.Command, backe
 	return writeLeaseResult(s, cmd, "transfer", transferFields(grant, successorPath))
 }
 
+func validateRemoteMaxHoldFlag(cmd *urfave.Command) (time.Duration, bool, error) {
+	if !cmd.IsSet("max-hold") {
+		return 0, false, nil
+	}
+	maxHold := cmd.Duration("max-hold")
+	if maxHold < time.Second || maxHold > 24*time.Hour {
+		return 0, false, reason.Invalid("max-hold must be between 1s and 24h")
+	}
+	return maxHold, true, nil
+}
+
+func resolveRemoteMaxHold(ctx context.Context, client *authority.HTTPClient, explicit time.Duration, set bool) (time.Duration, error) {
+	resp, err := client.Metadata(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if resp.Metadata != nil && resp.Metadata.MaxHoldMicros != nil {
+		advertised := time.Duration(*resp.Metadata.MaxHoldMicros) * time.Microsecond
+		if set {
+			if explicit > advertised {
+				return 0, reason.Invalid(fmt.Sprintf("requested max-hold %s exceeds remote authority maxHold %s", explicit, advertised))
+			}
+			return explicit, nil
+		}
+		return advertised, nil
+	}
+	if set {
+		return explicit, nil
+	}
+	return time.Hour, nil
+}
+
 // replayPendingRemoteAcquire recovers the exact retained acquire request. When
-// the caller also supplied acquisition inputs, they must select the same
-// resources: recovery replays the original request and never substitutes a
-// different one.
+// the caller also supplied acquisition inputs, they must match the retained
+// selection and maxHold: recovery replays the original request and never
+// substitutes a different one.
 func replayPendingRemoteAcquire(ctx context.Context, s *boundary, cmd *urfave.Command, backend *authorityContext, path string, resources []string) (bool, error) {
 	existing, err := handle.Read(path)
 	if err != nil || existing.PendingRequest == nil {
@@ -96,18 +130,26 @@ func replayPendingRemoteAcquire(ctx context.Context, s *boundary, cmd *urfave.Co
 	if existing.PendingRequest.Kind != "acquire" {
 		return true, s.handle(cmd, reason.New(reason.ReasonHandleInUse, "pending request requires recovery"))
 	}
-	if len(resources) > 0 {
+	maxHold, maxHoldSet, maxHoldErr := validateRemoteMaxHoldFlag(cmd)
+	if maxHoldErr != nil {
+		return true, s.handle(cmd, maxHoldErr)
+	}
+	if len(resources) > 0 || maxHoldSet {
 		// A fresh acquire for another session must not adopt this handle's request.
-		if backend.Config.SessionID != "" && backend.Config.SessionID != existing.SessionID {
+		if len(resources) > 0 && backend.Config.SessionID != "" && backend.Config.SessionID != existing.SessionID {
 			return true, s.handle(cmd, pendingAcquireRecovery(&existing, path))
 		}
 		var retained struct {
-			Resources []string `json:"resources"`
+			Resources     []string `json:"resources"`
+			MaxHoldMicros int64    `json:"maxHoldMicros"`
 		}
 		if json.Unmarshal(existing.PendingRequest.Request, &retained) != nil {
 			return true, s.handle(cmd, reason.New(reason.ReasonOperationRequestMismatch, "pending acquire request is invalid"))
 		}
-		if !sameResourceSelection(retained.Resources, resources) {
+		if len(resources) > 0 && !sameResourceSelection(retained.Resources, resources) {
+			return true, s.handle(cmd, pendingAcquireRecovery(&existing, path))
+		}
+		if maxHoldSet && maxHold.Microseconds() != retained.MaxHoldMicros {
 			return true, s.handle(cmd, pendingAcquireRecovery(&existing, path))
 		}
 	}
@@ -138,6 +180,10 @@ func remoteAcquire(ctx context.Context, s *boundary, cmd *urfave.Command, backen
 	if ttl < time.Second || ttl > time.Hour {
 		return s.handle(cmd, reason.Invalid("ttl must be between 1s and 1h"))
 	}
+	maxHoldFlag, maxHoldSet, err := validateRemoteMaxHoldFlag(cmd)
+	if err != nil {
+		return s.handle(cmd, err)
+	}
 	deadline, err := requestDeadlineCLI(cmd)
 	if err != nil {
 		return s.handle(cmd, err)
@@ -146,7 +192,7 @@ func remoteAcquire(ctx context.Context, s *boundary, cmd *urfave.Command, backen
 	if workKey == "" {
 		workKey = strings.Join(resources, ",")
 	}
-	request := lease.AcquireRequest{AuthorityID: backend.AuthorityID(), Resources: resources, AgentID: cfg.AgentID, SessionID: cfg.SessionID, WorkKey: workKey, TTL: ttl, MaxHold: time.Hour, CoordinationOnly: cmd.Bool("coordination-only"), LocalReplaceAllowed: localReplaceAllowed, RequestNotAfter: deadline}
+	request := lease.AcquireRequest{AuthorityID: backend.AuthorityID(), Resources: resources, AgentID: cfg.AgentID, SessionID: cfg.SessionID, WorkKey: workKey, TTL: ttl, CoordinationOnly: cmd.Bool("coordination-only"), LocalReplaceAllowed: localReplaceAllowed, RequestNotAfter: deadline}
 	if cmd.Bool("no-handle") {
 		if strings.TrimSpace(cmd.String("claim-id")) == "" || strings.TrimSpace(cfg.SessionID) == "" {
 			return s.handle(cmd, reason.Invalid("stateless acquire requires --claim-id and --session"))
@@ -199,6 +245,16 @@ func remoteAcquire(ctx context.Context, s *boundary, cmd *urfave.Command, backen
 			request.SessionID = randomHex(16)
 		}
 	}
+	maxHold, err := resolveRemoteMaxHold(ctx, backend.HTTP, maxHoldFlag, maxHoldSet)
+	if err != nil {
+		if classified := reason.As(err); classified != nil {
+			if _, ok := classified.Details["commitState"]; !ok {
+				classified.With("commitState", "not-committed")
+			}
+		}
+		return s.handle(cmd, err)
+	}
+	request.MaxHold = maxHold
 	waitUntil := time.Now().Add(wait)
 	for {
 		grant, err := backend.API.Acquire(ctx, request)

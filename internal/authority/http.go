@@ -78,6 +78,8 @@ type MetadataResult struct {
 	SupportedProtocolVersions []string  `json:"supportedProtocolVersions"`
 	AuthorityTime             time.Time `json:"authorityTime"`
 	AdmittedPrefixes          *[]string `json:"admittedPrefixes,omitempty"`
+	MaxTTLMicros              *int64    `json:"maxTTLMicros,omitempty"`
+	MaxHoldMicros             *int64    `json:"maxHoldMicros,omitempty"`
 }
 
 type InstallationSelfResult struct {
@@ -170,7 +172,7 @@ func (c *HTTPClient) Metadata(ctx context.Context) (Response, error) {
 		return Response{}, err
 	}
 	var metadata MetadataResult
-	if err := decodeStrict(resp.Result, &metadata); err != nil || metadata.AuthorityID != "" && metadata.AuthorityID != resp.AuthorityID || metadata.RestoreID != "" && metadata.RestoreID != resp.RestoreID {
+	if err := decodeStrict(resp.Result, &metadata); err != nil || metadata.AuthorityID != "" && metadata.AuthorityID != resp.AuthorityID || metadata.RestoreID != "" && metadata.RestoreID != resp.RestoreID || metadata.MaxTTLMicros != nil && *metadata.MaxTTLMicros <= 0 || metadata.MaxHoldMicros != nil && *metadata.MaxHoldMicros <= 0 {
 		return Response{}, reason.Invalid("remote metadata result is invalid")
 	}
 	metadata.AuthorityID, metadata.RestoreID, metadata.AuthorityTime = resp.AuthorityID, resp.RestoreID, resp.AuthorityTime

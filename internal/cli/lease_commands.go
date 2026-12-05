@@ -181,6 +181,9 @@ func acquireActionReal(s *boundary) func(context.Context, *urfave.Command) error
 		if backend.Remote {
 			return remoteAcquire(ctx, s, cmd, backend, resources, in.Keys[0].LocalReplaceAllowed)
 		}
+		if cmd.IsSet("max-hold") {
+			return s.handle(cmd, reason.Invalid("max-hold is remote-only"))
+		}
 		// --no-handle is the deliberately explicit stateless escape hatch.
 		if cmd.Bool("no-handle") {
 			if strings.TrimSpace(cmd.String("claim-id")) == "" {

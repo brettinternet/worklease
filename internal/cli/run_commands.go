@@ -271,7 +271,7 @@ func (sv *runSupervisor) acquire(ctx context.Context, id, dir string, resources 
 	if err != nil {
 		return nil, err
 	}
-	authorityID, profile, home, cfg := backend.AuthorityID(), backend.Profile, backend.Config.Home, backend.Config
+	authorityID, profile, home, cfg, remote := backend.AuthorityID(), backend.Profile, backend.Config.Home, backend.Config, backend.Remote
 	backend.Close()
 	if expected := sv.cmd.String("expect-authority"); expected != "" && expected != authorityID {
 		return nil, reason.New(reason.ReasonAuthorityMismatch, "selected authority differs from the expected authority")
@@ -296,6 +296,14 @@ func (sv *runSupervisor) acquire(ctx context.Context, id, dir string, resources 
 	// redirect the run's claim away from the path the worker receives.
 	sv.handlePath = handle.ContextualPath(home, root, session, authorityID)
 	args := []string{"acquire", "--session", session, "--handle", sv.handlePath, "--ttl", sv.ttl.String(), "--coordination-only", "--work-key", "run " + id}
+	if remote {
+		if maxDuration := sv.cmd.Duration("max-duration"); maxDuration > 0 {
+			if maxDuration > 24*time.Hour {
+				return nil, reason.Invalid("max-duration exceeds remote authority maximum hold of 24h")
+			}
+			args = append(args, "--max-hold", max(maxDuration, time.Second).String())
+		}
+	}
 	for _, key := range resources {
 		args = append(args, "--resource", key)
 	}

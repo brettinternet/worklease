@@ -122,6 +122,9 @@ func TestEnrollmentAcquireAndHeartbeatUseDistinctBearers(t *testing.T) {
 	if !ok || len(prefixes) != 1 || prefixes[0] != "coordination:" {
 		t.Fatalf("metadata prefixes = %#v", metadataResult["admittedPrefixes"])
 	}
+	if metadataResult["maxTTLMicros"] != float64(time.Minute.Microseconds()) || metadataResult["maxHoldMicros"] != float64(time.Hour.Microseconds()) {
+		t.Fatalf("metadata bounds = ttl:%#v hold:%#v", metadataResult["maxTTLMicros"], metadataResult["maxHoldMicros"])
+	}
 	installationCredential := strings.Repeat("b", 64)
 	installationID := strings.Repeat("1", 32)
 	deadline := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)

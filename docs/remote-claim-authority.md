@@ -172,6 +172,11 @@ remain valid. Excess rate-limited requests or concurrent `/v1/watch` requests
 fail with HTTP `429`, reason `rate-limited`, and an integer `Retry-After`
 header. Rate-limiter windows expire after one minute and cap retained entries
 in memory.
+`GET /.well-known/worklease` advertises `admittedPrefixes`, `maxTTLMicros`, and
+`maxHoldMicros`. Remote `worklease acquire` accepts `--max-hold` (1s–24h) and
+defaults to the server's advertised `maxHold` when omitted; `worklease run`
+requests a covering `maxHold` for `--max-duration` and fails fast if it exceeds
+the server's `maxHold`.
 Cleartext HTTP requires `allowInsecureHTTP: true` or
 `serve --allow-insecure-http` and exposes credentials and claim data.
 

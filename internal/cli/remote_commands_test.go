@@ -40,6 +40,11 @@ func (f cliRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { r
 
 func remoteCLIFixture(t *testing.T) (string, string, string) {
 	t.Helper()
+	return remoteCLIFixtureWithMaxHold(t, "1h")
+}
+
+func remoteCLIFixtureWithMaxHold(t *testing.T, maxHold string) (string, string, string) {
+	t.Helper()
 	ctx := context.Background()
 	home := t.TempDir()
 	if err := store.MarkHosted(home); err != nil {
@@ -64,7 +69,7 @@ func remoteCLIFixture(t *testing.T) (string, string, string) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := server.New(ctx, server.Config{Home: home, Listen: "127.0.0.1:8443", Prefixes: []string{"coordination:"}, MaxTTL: "1m", MaxHold: "1h", HealthRate: 100, MetadataRate: 100, EnrollmentRate: 100}, true, nil)
+	srv, err := server.New(ctx, server.Config{Home: home, Listen: "127.0.0.1:8443", Prefixes: []string{"coordination:"}, MaxTTL: "1m", MaxHold: maxHold, HealthRate: 100, MetadataRate: 100, EnrollmentRate: 100}, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,16 +494,48 @@ func TestPendingRemoteAcquireRefusesChangedAndInvalidAcquisitionInputs(t *testin
 	if _, err = runRemoteCLI(t, "acquire", "--profile", profileName, "--home", clientHome, "--handle", claimHandle, "--resource", "coordination:staged", "--resource", "coordination:staged", "--json"); reason.As(err) == nil || reason.As(err).Reason != reason.ReasonInvalidResource {
 		t.Fatalf("malformed resource input=%v", err)
 	}
+	if _, err = runRemoteCLI(t, "acquire", "--profile", profileName, "--home", clientHome, "--handle", claimHandle, "--resource", "coordination:staged", "--max-hold", "30m", "--json"); reason.As(err) == nil || reason.As(err).Reason != reason.ReasonRecoveryRequired {
+		t.Fatalf("changed max-hold replayed or misreported: err=%v", err)
+	}
+	if _, err = runRemoteCLI(t, "acquire", "--profile", profileName, "--home", clientHome, "--handle", claimHandle, "--max-hold", "30m", "--json"); reason.As(err) == nil || reason.As(err).Reason != reason.ReasonRecoveryRequired {
+		t.Fatalf("bare handle with changed max-hold replayed or misreported: err=%v", err)
+	}
+	if _, err = runRemoteCLI(t, "acquire", "--profile", profileName, "--home", clientHome, "--handle", claimHandle, "--max-hold", "500ms", "--json"); reason.As(err) == nil || reason.As(err).Reason != reason.ReasonInvalidArgument {
+		t.Fatalf("invalid max-hold on pending handle=%v", err)
+	}
 
 	after, err := handle.Read(claimHandle)
 	if err != nil || after.PendingRequest == nil || after.PendingRequest.OperationID != claimID || !bytes.Equal(after.PendingRequest.Request, before.PendingRequest.Request) {
 		t.Fatalf("refusals changed retained request: %#v err=%v", after, err)
 	}
 
-	// The same resources still recover the retained request exactly.
-	out, err = runRemoteCLI(t, "acquire", "--profile", profileName, "--home", clientHome, "--handle", claimHandle, "--resource", "coordination:staged", "--json")
+	// Capture the replayed acquire body to confirm maxHoldMicros is preserved.
+	var replayedMaxHold int64
+	originalTransport := http.DefaultTransport
+	http.DefaultTransport = cliRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/v1/claims/acquire" && request.Body != nil {
+			body, readErr := io.ReadAll(request.Body)
+			if readErr != nil {
+				return nil, readErr
+			}
+			var payload struct {
+				MaxHoldMicros int64 `json:"maxHoldMicros"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			replayedMaxHold = payload.MaxHoldMicros
+			request.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		return originalTransport.RoundTrip(request)
+	})
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+
+	// The same resources and max-hold still recover the retained request exactly.
+	out, err = runRemoteCLI(t, "acquire", "--profile", profileName, "--home", clientHome, "--handle", claimHandle, "--resource", "coordination:staged", "--max-hold", "1h", "--json")
 	if err != nil || !strings.Contains(out, `"resources":["coordination:staged"]`) {
 		t.Fatalf("matching-input replay: %v output=%s", err, out)
+	}
+	if replayedMaxHold != time.Hour.Microseconds() {
+		t.Fatalf("replayed maxHoldMicros = %d, want %d", replayedMaxHold, time.Hour.Microseconds())
 	}
 	ready, err := handle.Read(claimHandle)
 	if err != nil || ready.State != "ready" || ready.PendingRequest != nil || ready.ClaimID != claimID {
@@ -1180,4 +1217,167 @@ func TestRemoteInviteWritesOnlyProtectedSecretFile(t *testing.T) {
 	if strings.Contains(out, artifact.Invite) {
 		t.Fatal("ordinary output exposed invite secret")
 	}
+}
+
+func captureRemoteAcquireMaxHold(t *testing.T, stripMetadataBounds bool) (*int64, *int) {
+	t.Helper()
+	var captured int64
+	var acquireCalls int
+	originalTransport := http.DefaultTransport
+	http.DefaultTransport = cliRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == "/v1/claims/acquire" && request.Body != nil {
+			acquireCalls++
+			body, err := io.ReadAll(request.Body)
+			if err != nil {
+				return nil, err
+			}
+			var payload struct {
+				MaxHoldMicros int64 `json:"maxHoldMicros"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			captured = payload.MaxHoldMicros
+			request.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		resp, err := originalTransport.RoundTrip(request)
+		if err != nil || !stripMetadataBounds || request.URL.Path != "/.well-known/worklease" {
+			return resp, err
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		var env map[string]any
+		if json.Unmarshal(raw, &env) == nil {
+			if res, ok := env["result"].(map[string]any); ok {
+				delete(res, "maxTTLMicros")
+				delete(res, "maxHoldMicros")
+				if rewritten, mErr := json.Marshal(env); mErr == nil {
+					raw = rewritten
+				}
+			}
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		resp.ContentLength = int64(len(raw))
+		return resp, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = originalTransport })
+	return &captured, &acquireCalls
+}
+
+func TestRemoteAcquireMaxHold(t *testing.T) {
+	t.Run("server 30m default and explicit", func(t *testing.T) {
+		profile, clientHome, _ := remoteCLIFixtureWithMaxHold(t, "30m")
+		captured, calls := captureRemoteAcquireMaxHold(t, false)
+
+		// Omitting --max-hold uses the server's advertised 30m maxHold.
+		out, err := runRemoteCLI(t, "acquire", "--profile", profile, "--home", clientHome, "--handle", filepath.Join(t.TempDir(), "default.json"), "--resource", "coordination:hold-default", "--ttl", "30s", "--json")
+		if err != nil {
+			t.Fatalf("default maxHold acquire: %v output=%s", err, out)
+		}
+		if *captured != (30 * time.Minute).Microseconds() {
+			t.Fatalf("default maxHoldMicros = %d, want %d", *captured, (30 * time.Minute).Microseconds())
+		}
+
+		// Explicit --max-hold within limit is sent verbatim.
+		out, err = runRemoteCLI(t, "acquire", "--profile", profile, "--home", clientHome, "--handle", filepath.Join(t.TempDir(), "explicit.json"), "--resource", "coordination:hold-explicit", "--ttl", "30s", "--max-hold", "10m", "--json")
+		if err != nil {
+			t.Fatalf("explicit maxHold acquire: %v output=%s", err, out)
+		}
+		if *captured != (10 * time.Minute).Microseconds() {
+			t.Fatalf("explicit maxHoldMicros = %d, want %d", *captured, (10 * time.Minute).Microseconds())
+		}
+
+		// Explicit --max-hold above server maxHold fails fast without dispatching acquire.
+		before := *calls
+		_, err = runRemoteCLI(t, "acquire", "--profile", profile, "--home", clientHome, "--handle", filepath.Join(t.TempDir(), "too-high.json"), "--resource", "coordination:hold-too-high", "--ttl", "30s", "--max-hold", "45m", "--json")
+		if reason.As(err) == nil || reason.As(err).Reason != reason.ReasonInvalidArgument {
+			t.Fatalf("excessive max-hold err=%v, want invalid-argument", err)
+		}
+		if *calls != before {
+			t.Fatalf("excessive max-hold dispatched acquire (%d -> %d)", before, *calls)
+		}
+	})
+
+	t.Run("server 24h allows holds beyond 1h", func(t *testing.T) {
+		profile, clientHome, _ := remoteCLIFixtureWithMaxHold(t, "24h")
+		captured, _ := captureRemoteAcquireMaxHold(t, false)
+
+		out, err := runRemoteCLI(t, "acquire", "--profile", profile, "--home", clientHome, "--handle", filepath.Join(t.TempDir(), "long.json"), "--resource", "coordination:hold-24h", "--ttl", "30s", "--json")
+		if err != nil {
+			t.Fatalf("24h default acquire: %v output=%s", err, out)
+		}
+		if *captured != (24 * time.Hour).Microseconds() {
+			t.Fatalf("24h default maxHoldMicros = %d, want %d", *captured, (24 * time.Hour).Microseconds())
+		}
+	})
+
+	t.Run("old server omitting metadata bounds falls back to 1h", func(t *testing.T) {
+		profile, clientHome, _ := remoteCLIFixtureWithMaxHold(t, "24h")
+		captured, _ := captureRemoteAcquireMaxHold(t, true)
+
+		out, err := runRemoteCLI(t, "acquire", "--profile", profile, "--home", clientHome, "--handle", filepath.Join(t.TempDir(), "old.json"), "--resource", "coordination:hold-old", "--ttl", "30s", "--json")
+		if err != nil {
+			t.Fatalf("old server acquire: %v output=%s", err, out)
+		}
+		if *captured != time.Hour.Microseconds() {
+			t.Fatalf("old server fallback maxHoldMicros = %d, want %d", *captured, time.Hour.Microseconds())
+		}
+	})
+
+	t.Run("local authority rejects max-hold", func(t *testing.T) {
+		home := t.TempDir()
+		_, err := runRemoteCLI(t, "--local", "acquire", "--home", home, "--handle", filepath.Join(t.TempDir(), "local.json"), "--resource", "coordination:local-hold", "--max-hold", "10m", "--json")
+		if reason.As(err) == nil || reason.As(err).Reason != reason.ReasonInvalidArgument {
+			t.Fatalf("local max-hold err=%v, want invalid-argument", err)
+		}
+	})
+}
+
+func TestRemoteRunMaxHold(t *testing.T) {
+	t.Run("max-duration 2h against 24h server acquires with 2h maxHold", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		profile, clientHome, _ := remoteCLIFixtureWithMaxHold(t, "24h")
+		captured, _ := captureRemoteAcquireMaxHold(t, false)
+
+		out, err := runRemoteCLI(t, "--profile", profile, "--home", clientHome, "run", "--resource", "coordination:run-2h", "--ttl", "30s", "--max-duration", "2h", "--", "sh", "-c", "true")
+		if err != nil {
+			t.Fatalf("remote run 2h: %v output=%s", err, out)
+		}
+		if *captured != (2 * time.Hour).Microseconds() {
+			t.Fatalf("run 2h maxHoldMicros = %d, want %d", *captured, (2 * time.Hour).Microseconds())
+		}
+	})
+
+	t.Run("max-duration exceeding server maxHold fails fast", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		profile, clientHome, _ := remoteCLIFixtureWithMaxHold(t, "30m")
+		_, calls := captureRemoteAcquireMaxHold(t, false)
+		marker := filepath.Join(t.TempDir(), "ran")
+
+		_, err := runRemoteCLI(t, "--profile", profile, "--home", clientHome, "run", "--resource", "coordination:run-too-long", "--ttl", "30s", "--max-duration", "2h", "--", "sh", "-c", "touch "+marker)
+		if reason.As(err) == nil || reason.As(err).Reason != reason.ReasonInvalidArgument {
+			t.Fatalf("run exceeding server maxHold err=%v, want invalid-argument", err)
+		}
+		if *calls != 0 {
+			t.Fatalf("run exceeding server maxHold dispatched %d acquire calls", *calls)
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("worker ran despite max-duration exceeding server maxHold")
+		}
+	})
+
+	t.Run("without max-duration against 30m server uses advertised 30m", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		profile, clientHome, _ := remoteCLIFixtureWithMaxHold(t, "30m")
+		captured, _ := captureRemoteAcquireMaxHold(t, false)
+
+		out, err := runRemoteCLI(t, "--profile", profile, "--home", clientHome, "run", "--resource", "coordination:run-30m", "--ttl", "30s", "--", "sh", "-c", "true")
+		if err != nil {
+			t.Fatalf("remote run 30m default: %v output=%s", err, out)
+		}
+		if *captured != (30 * time.Minute).Microseconds() {
+			t.Fatalf("run default maxHoldMicros = %d, want %d", *captured, (30 * time.Minute).Microseconds())
+		}
+	})
 }

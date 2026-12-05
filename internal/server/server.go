@@ -320,6 +320,8 @@ type Server struct {
 	watches         *watchLimiter
 	logger          *log.Logger
 	shutdown        time.Duration
+	maxTTL          time.Duration
+	maxHold         time.Duration
 	gcInterval      time.Duration
 	gcRetentionDays float64
 }
@@ -380,6 +382,8 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 		watches:         newWatchLimiter(cfg.MaxConcurrentWatches, cfg.MaxWatchesPerInstallation),
 		logger:          logger,
 		shutdown:        shutdown,
+		maxTTL:          ttl,
+		maxHold:         hold,
 		gcInterval:      gcInterval,
 		gcRetentionDays: cfg.GCRetentionDays,
 	}

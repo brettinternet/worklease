@@ -209,7 +209,10 @@ the run's claim. An `acquire` through that inherited handle is refused with
 stops renewing and records the claim as released by the worker. Before exiting it may write
 `{"outcome":"done|blocked|review|failed","summary":"..."}` (at most 8 KiB) to
 `WORKLEASE_RUN_RESULT`; otherwise exit 0 is `done` and anything else `failed`.
-The supervisor imposes `stopped` or `timeout` (`--max-duration`).
+The supervisor imposes `stopped` or `timeout` (`--max-duration`). Against a
+remote authority, `--max-duration` acquires with a `--max-hold` covering the run
+and fails fast if `--max-duration` exceeds the server's `maxHold`; without
+`--max-duration`, the claim uses the server's advertised `maxHold`.
 
 Records and logs are owner-private files under
 `$XDG_STATE_HOME/worklease/runs/` (default `~/.local/state/worklease/runs/`).
@@ -447,7 +450,11 @@ authority.
 A claim contains one immutable claim ID, one credential, one revision stream,
 and one to 32 resources. All lifecycle mutations apply to the whole claim.
 
-MCP leases have an absolute `maxHold` deadline; ordinary CLI claims do not.
+Local CLI claims have no `maxHold` deadline; MCP leases and remote CLI claims
+always carry an authoritative `maxHold` ceiling. On a remote authority,
+`acquire --max-hold DURATION` (1s–24h, remote-only) sets the hold ceiling
+explicitly and defaults to the server's advertised `maxHold` (falling back to
+1h on older servers that omit `maxHoldMicros`).
 Concurrent loops need distinct contextual handle selectors even in one checkout.
 The selector is not part of a resource key and does not create an independent
 resource-lock namespace.

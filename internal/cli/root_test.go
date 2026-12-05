@@ -271,7 +271,7 @@ func TestCanonicalCommandHelpPathsFlagsAndExamples(t *testing.T) {
 	tests := []canonicalHelpCase{
 		{path: "version", example: "worklease version --json", flags: []string{}},
 		{path: "key", example: "worklease key --path README.md", flags: []string{"resource", "provider", "source", "item", "path", "coordination-only"}},
-		{path: "acquire", example: "worklease acquire --path README.md", flags: []string{"resource", "provider", "source", "item", "path", "coordination-only", "ttl", "wait", "poll-interval", "agent", "work-key", "session", "handle", "claim-id", "token-file", "token-fd", "request-not-after", "no-handle"}},
+		{path: "acquire", example: "worklease acquire --path README.md", flags: []string{"resource", "provider", "source", "item", "path", "coordination-only", "ttl", "max-hold", "wait", "poll-interval", "agent", "work-key", "session", "handle", "claim-id", "token-file", "token-fd", "request-not-after", "no-handle"}},
 		{path: "status", example: "worklease status", flags: []string{"handle", "lease", "claim-id", "token-file", "token-fd", "revision", "session", "resource", "full"}},
 		{path: "list", example: "worklease list", flags: []string{"resource", "full"}},
 		{path: "heartbeat", example: "worklease heartbeat", flags: []string{"handle", "lease", "claim-id", "token-file", "token-fd", "revision", "session", "ttl", "operation-id", "request-not-after"}},
