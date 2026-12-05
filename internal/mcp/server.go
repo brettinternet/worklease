@@ -53,26 +53,36 @@ type requestState struct {
 func (s *requestState) cancelRequest()     { s.mu.Lock(); s.cancelled = true; s.mu.Unlock(); s.cancel() }
 func (s *requestState) wasCancelled() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.cancelled }
 
+type pooledRemote struct {
+	profile   config.Profile
+	client    *authority.HTTPClient
+	authority authority.Authority
+}
+
 type Server struct {
-	options      Options
-	mu           sync.Mutex
-	requests     map[string]*requestState
-	seen         map[string]struct{}
-	leases       map[string]*runtimeLease
-	bindings     map[string]authorityBinding
-	writerMu     sync.Mutex
-	active       sync.WaitGroup
-	slots        chan struct{}
-	done         chan struct{}
-	legacy       bool
-	modern       bool
-	legacyReady  chan struct{}
-	serveCancel  context.CancelFunc
-	inputMu      sync.Mutex
-	input        io.Closer
-	remote       authority.Authority
-	remoteClient *authority.HTTPClient
-	profile      *config.Profile
+	options        Options
+	mu             sync.Mutex
+	requests       map[string]*requestState
+	seen           map[string]struct{}
+	leases         map[string]*runtimeLease
+	bindings       map[string]authorityBinding
+	remotePool     map[string]*pooledRemote
+	writerMu       sync.Mutex
+	active         sync.WaitGroup
+	slots          chan struct{}
+	done           chan struct{}
+	legacy         bool
+	modern         bool
+	legacyReady    chan struct{}
+	serveCancel    context.CancelFunc
+	inputMu        sync.Mutex
+	input          io.Closer
+	remote         authority.Authority
+	remoteClient   *authority.HTTPClient
+	profile        *config.Profile
+	nowFunc        func() time.Time
+	renewRetryBase time.Duration
+	renewRetryMax  time.Duration
 }
 
 // Serve runs the newline-delimited stdio protocol. It never writes logs to stdout.
@@ -224,6 +234,7 @@ func (s *Server) Serve(ctx context.Context, input io.Reader, output io.Writer) e
 	}
 	// A finishing acquire may have registered renewal after the first stop.
 	s.stopAllRenewals()
+	s.closeRemoteClients()
 	close(s.done)
 	return nil
 }

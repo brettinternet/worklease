@@ -176,13 +176,14 @@ func activateGrantHandle(path string, grant lease.Grant) error {
 	if err := json.Unmarshal(h.PendingRequest.Request, &request); err != nil || request.AuthorityID != grant.AuthorityID || request.ClaimID != grant.ClaimID || request.AgentID != grant.AgentID || request.SessionID != grant.SessionID || request.WorkKey != grant.WorkKey || !sameResourceSet(request.Resources, grant.Resources) {
 		return fmt.Errorf("remote grant does not match pending acquire")
 	}
+	expectedRestoreID := h.PendingRequest.ExpectedRestoreID
 	h.Revision, h.ExpiresAt, h.State, h.PendingRequest = grant.Revision, grant.ExpiresAt, "ready", nil
 	restoreID := grant.RestoreID
 	if restoreID == "" {
 		restoreID = h.RestoreID
 	}
-	if restoreID == "" && h.PendingRequest != nil {
-		restoreID = h.PendingRequest.ExpectedRestoreID
+	if restoreID == "" {
+		restoreID = expectedRestoreID
 	}
 	h.AuthorityID, h.RestoreID, h.Resources, h.AgentID, h.SessionID, h.LocalReplaceAllowed = grant.AuthorityID, restoreID, append([]string(nil), grant.Resources...), grant.AgentID, grant.SessionID, grant.LocalReplaceAllowed
 	return lock.Write(path, h)

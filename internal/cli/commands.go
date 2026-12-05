@@ -343,6 +343,7 @@ func newCommands(s *boundary) []*urfavecli.Command {
 		if err != nil {
 			return err
 		}
+		defer server.Close()
 		return server.Serve(ctx, os.Stdin, s.writer)
 	}
 

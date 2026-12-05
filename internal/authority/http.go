@@ -30,7 +30,11 @@ import (
 	"github.com/brettinternet/worklease/internal/reason"
 )
 
-const protocolVersion = "worklease-http/1"
+const (
+	protocolVersion             = "worklease-http/1"
+	defaultHTTPRequestTimeout   = 30 * time.Second
+	defaultWatchTimeoutHeadroom = 15 * time.Second
+)
 
 type RequestSpec struct {
 	Path                   string
@@ -95,10 +99,12 @@ type wireError struct {
 }
 
 type HTTPClient struct {
-	profile config.Profile
-	http    *http.Client
-	pending PendingStore
-	clock   *AuthorityClock
+	profile        config.Profile
+	http           *http.Client
+	pending        PendingStore
+	clock          *AuthorityClock
+	requestTimeout time.Duration
+	watchHeadroom  time.Duration
 }
 
 func NewHTTPClient(profile config.Profile, pending PendingStore, transport http.RoundTripper) (*HTTPClient, error) {
@@ -124,6 +130,37 @@ func NewHTTPClient(profile config.Profile, pending PendingStore, transport http.
 }
 func (c *HTTPClient) Profile() config.Profile { return c.profile }
 func (c *HTTPClient) Clock() *AuthorityClock  { return c.clock }
+func (c *HTTPClient) CloseIdleConnections() {
+	if c == nil || c.http == nil {
+		return
+	}
+	c.http.CloseIdleConnections()
+}
+func (c *HTTPClient) Close() error {
+	c.CloseIdleConnections()
+	return nil
+}
+func (c *HTTPClient) timeoutForRequest(path string, body []byte) time.Duration {
+	timeout := c.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultHTTPRequestTimeout
+	}
+	if path == "/v1/watch" && len(body) > 0 {
+		var watchReq struct {
+			TimeoutMicros int64 `json:"timeoutMicros"`
+		}
+		if json.Unmarshal(body, &watchReq) == nil && watchReq.TimeoutMicros > 0 {
+			headroom := c.watchHeadroom
+			if headroom <= 0 {
+				headroom = defaultWatchTimeoutHeadroom
+			}
+			if watchTimeout := time.Duration(watchReq.TimeoutMicros)*time.Microsecond + headroom; watchTimeout > timeout {
+				timeout = watchTimeout
+			}
+		}
+	}
+	return timeout
+}
 func (c *HTTPClient) Metadata(ctx context.Context) (Response, error) {
 	resp, err := c.do(ctx, "GET", "/.well-known/worklease", nil, RequestSpec{})
 	if err != nil {
@@ -332,7 +369,7 @@ func (c *HTTPClient) Call(ctx context.Context, s RequestSpec) (Response, error) 
 	}
 	if err != nil {
 		if s.Mutating && (resp.AuthorityID == "" || !reason.DefinitiveNoCommit(err)) {
-			return Response{}, reason.New(reason.ReasonUnknownOutcome, "remote request outcome is uncertain")
+			return Response{}, reason.New(reason.ReasonUnknownOutcome, "remote request outcome is uncertain").With("commitState", "unknown")
 		}
 		if s.Mutating {
 			classified := reason.As(err)
@@ -620,7 +657,7 @@ func classifyRemoteTransportError(ctx context.Context, err error) error {
 		kind = "refused"
 	case errors.As(err, &hostnameErr), errors.As(err, &authorityErr), errors.As(err, &certificateErr), errors.As(err, &recordErr):
 		kind = "tls"
-	case errors.As(err, &netErr) && netErr.Timeout():
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
 		kind = "timeout"
 	case certificateReason:
 		kind = "tls"
@@ -646,7 +683,15 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body []byte, s
 	}
 	u := *base
 	u.Path = strings.TrimRight(base.Path, "/") + path
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if timeout := c.timeoutForRequest(path, body); timeout > 0 {
+		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > timeout {
+			reqCtx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, u.String(), bytes.NewReader(body))
 	if err != nil {
 		return Response{}, reason.New(reason.ReasonInvalidArgument, "remote request could not be created")
 	}
@@ -730,7 +775,10 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, body []byte, s
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, max+1))
 	received := time.Now()
-	if err != nil || int64(len(b)) > max {
+	if err != nil {
+		return Response{}, classifyRemoteTransportError(ctx, err)
+	}
+	if int64(len(b)) > max {
 		return Response{}, reason.New(reason.ReasonResponseTooLarge, "remote response is too large")
 	}
 	ct, _, ctErr := mime.ParseMediaType(res.Header.Get("Content-Type"))

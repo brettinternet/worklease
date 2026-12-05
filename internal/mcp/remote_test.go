@@ -5,10 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -442,5 +446,224 @@ func TestRemoteMCPAuthenticationGuidanceNamesProfile(t *testing.T) {
 	errorFields, _ := fields["error"].(map[string]any)
 	if errorFields["reason"] != "authentication-required" || !strings.Contains(errorFields["details"].(map[string]any)["action"].(string), "--profile team") {
 		t.Fatalf("guidance=%#v", fields)
+	}
+}
+
+func TestRemoteMCPPoolsHTTPClientsPerProfileAndClosesOnTeardown(t *testing.T) {
+	profile, home, _, _ := remoteMCPFixture(t, true)
+	s, err := NewServer(Options{Home: home, AgentID: "pool-agent", SessionID: "pool-session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := s.openNamedAuthority(context.Background(), profile.Name, &profile, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := s.openNamedAuthority(context.Background(), profile.Name, &profile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b1.client == nil || b1.client != b2.client {
+		t.Fatalf("expected pooled HTTPClient reuse, got %p vs %p", b1.client, b2.client)
+	}
+	b1.Close()
+	b2.Close()
+
+	// Updating profile fields on disk invalidates the cached client.
+	updated := profile
+	updated.RestoreID = strings.Repeat("e", 32)
+	paths := config.UserProfilePaths(os.Getenv)
+	profiles, defaultName, err := config.LoadProfiles(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles[profile.Name] = updated
+	list := make([]config.Profile, 0, len(profiles))
+	for _, p := range profiles {
+		list = append(list, p)
+	}
+	if err := config.SaveProfiles(paths, list, defaultName); err != nil {
+		t.Fatal(err)
+	}
+	b3, err := s.openNamedAuthority(context.Background(), profile.Name, &updated, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b3.client == nil || b3.client == b1.client {
+		t.Fatalf("expected profile change to allocate new HTTPClient, got same %p", b3.client)
+	}
+	b3.Close()
+
+	s.Close()
+	s.mu.Lock()
+	remaining := len(s.remotePool)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("remotePool still has %d entries after Close()", remaining)
+	}
+}
+
+func TestRemoteMCPRenewLoopRetriesTransientErrorsAndRecovers(t *testing.T) {
+	profile, home, _, _ := remoteMCPFixture(t, true)
+	target, err := url.Parse(profile.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reverseProxy := httputil.NewSingleHostReverseProxy(target)
+	var failRequests atomic.Bool
+	var failedCount atomic.Int32
+	failedTwice := make(chan struct{}, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failRequests.Load() {
+			if failedCount.Add(1) == 2 {
+				select {
+				case failedTwice <- struct{}{}:
+				default:
+				}
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hijackErr := hj.Hijack(); hijackErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		reverseProxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	proxyProfile := profile
+	proxyProfile.Endpoint = proxy.URL
+	paths := config.UserProfilePaths(os.Getenv)
+	profiles, defaultName, err := config.LoadProfiles(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles[proxyProfile.Name] = proxyProfile
+	list := make([]config.Profile, 0, len(profiles))
+	for _, p := range profiles {
+		list = append(list, p)
+	}
+	if err := config.SaveProfiles(paths, list, defaultName); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewServer(Options{Home: home, AgentID: "retry-agent", SessionID: "retry-session", TTL: 5 * time.Second, Profile: &proxyProfile, ProfileName: proxyProfile.Name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.renewRetryBase = 15 * time.Millisecond
+	s.renewRetryMax = 50 * time.Millisecond
+	t.Cleanup(s.Close)
+
+	// Acquire while proxy is healthy, then immediately break connectivity before renewal ticks.
+	result, err := s.Call(context.Background(), "acquire", map[string]any{"resources": []string{"coordination:retry-renew"}, "ttl": 4.0, "maxHold": 60.0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := mcpFields(t, result)
+	leaseRef, _ := fields["lease"].(string)
+	if leaseRef == "" {
+		t.Fatalf("acquire failed: %#v", fields)
+	}
+	failRequests.Store(true)
+
+	// Wait for at least two transient failures to be retried.
+	select {
+	case <-failedTwice:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("renewLoop did not retry transient failures (failedCount=%d)", failedCount.Load())
+	}
+
+	// Renewer must still be active after transient failures.
+	s.mu.Lock()
+	rl := s.leases[leaseRef]
+	status := ""
+	if rl != nil {
+		status = rl.status
+	}
+	s.mu.Unlock()
+	if status != "active" {
+		t.Fatalf("renewer status after transient errors = %q, want active", status)
+	}
+
+	// Restore connectivity and verify renewal recovers and advances revision.
+	failRequests.Store(false)
+	handlePath := s.handlePath(leaseRef)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		h, readErr := handle.Read(handlePath)
+		if readErr == nil && h.Revision > 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("renewLoop did not recover after connectivity returned: handle=%#v err=%v", h, readErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Release stops the renewer cleanly.
+	rel, err := s.Call(context.Background(), "release", map[string]any{"lease": leaseRef, "reason": "done"})
+	if err != nil || mcpFields(t, rel)["ok"] != true {
+		t.Fatalf("release failed: err=%v result=%#v", err, rel)
+	}
+}
+
+func TestRemoteMCPRenewLoopStopsImmediatelyOnRevocation(t *testing.T) {
+	adminProfile, home, adminClient, _ := remoteMCPFixture(t, true)
+	invite := strings.Repeat("b", 64)
+	digest := sha256.Sum256([]byte(invite))
+	remoteAdminCall(t, adminClient, adminProfile, "/v1/admin/invites/issue", "invite-issue", strings.Repeat("c", 32), map[string]any{"inviteId": strings.Repeat("d", 32), "role": "write", "label": "renew-revoke-test", "expiresAt": "", "inviteSha256": hex.EncodeToString(digest[:])})
+	workerProfile := adminProfile
+	workerProfile.Name = "worker-renew"
+	workerProfile.Credential.Path = filepath.Join(filepath.Dir(adminProfile.Credential.Path), "worker-renew")
+	workerClient, err := authority.NewHTTPClient(workerProfile, authority.NewFilePendingStore(filepath.Join(home, "worker-renew-pending")), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolledProfile, installation, err := workerClient.Enroll(context.Background(), invite, "worker-renew", config.UserProfilePaths(os.Getenv))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewServer(Options{Home: home, AgentID: "revoke-agent", SessionID: "revoke-session", TTL: 2 * time.Second, Profile: &enrolledProfile, ProfileName: enrolledProfile.Name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.renewRetryBase = 10 * time.Millisecond
+	s.renewRetryMax = 25 * time.Millisecond
+	t.Cleanup(s.Close)
+
+	result, err := s.Call(context.Background(), "acquire", map[string]any{"resources": []string{"coordination:revoke-renew"}, "ttl": 2.0, "maxHold": 60.0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := mcpFields(t, result)
+	leaseRef, _ := fields["lease"].(string)
+	if leaseRef == "" {
+		t.Fatalf("acquire failed: %#v", fields)
+	}
+	s.mu.Lock()
+	rl := s.leases[leaseRef]
+	s.mu.Unlock()
+	if rl == nil {
+		t.Fatal("expected active runtimeLease")
+	}
+
+	// Revoke the worker installation; renewLoop must exit definitively.
+	remoteAdminCall(t, adminClient, adminProfile, "/v1/admin/installations/revoke", "installation-revoke", strings.Repeat("e", 32), map[string]any{"installationId": installation.InstallationID, "reason": "test"})
+
+	select {
+	case <-rl.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("renewLoop did not stop after installation revocation")
+	}
+	s.mu.Lock()
+	finalStatus := rl.status
+	s.mu.Unlock()
+	if finalStatus != "stopped" {
+		t.Fatalf("renewer status after revocation = %q, want stopped", finalStatus)
 	}
 }

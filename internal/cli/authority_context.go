@@ -49,7 +49,13 @@ type authorityContext struct {
 }
 
 func (a *authorityContext) Close() error {
-	if a == nil || a.Store == nil {
+	if a == nil {
+		return nil
+	}
+	if a.HTTP != nil {
+		a.HTTP.CloseIdleConnections()
+	}
+	if a.Store == nil {
 		return nil
 	}
 	return a.Store.Close()

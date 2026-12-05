@@ -55,11 +55,15 @@ func NewServer(opts Options) (*Server, error) {
 	if opts.SessionID == "" {
 		opts.SessionID = opID()
 	}
-	s := &Server{options: opts, requests: map[string]*requestState{}, seen: map[string]struct{}{}, leases: map[string]*runtimeLease{}, bindings: map[string]authorityBinding{}}
+	s := &Server{options: opts, requests: map[string]*requestState{}, seen: map[string]struct{}{}, leases: map[string]*runtimeLease{}, bindings: map[string]authorityBinding{}, remotePool: map[string]*pooledRemote{}}
 	if opts.Profile != nil {
 		profile := *opts.Profile
 		if profile.Name == "" {
 			profile.Name = opts.ProfileName
+		}
+		poolName := opts.ProfileName
+		if poolName == "" {
+			poolName = profile.Name
 		}
 		pending := authority.NewFilePendingStore(filepath.Join(opts.Home, "pending", opts.ProfileName))
 		client, err := authority.NewHTTPClient(profile, pending, nil)
@@ -68,9 +72,13 @@ func NewServer(opts Options) (*Server, error) {
 		}
 		remote, err := authority.NewRemoteAuthority(client)
 		if err != nil {
+			client.CloseIdleConnections()
 			return nil, err
 		}
 		s.remote, s.remoteClient, s.profile = remote, client, &profile
+		if poolName != "" {
+			s.remotePool[poolName] = &pooledRemote{profile: profile, client: client, authority: remote}
+		}
 	}
 	return s, nil
 }
@@ -150,16 +158,79 @@ func (s *Server) openNamedAuthority(ctx context.Context, name string, expected *
 	if expected != nil {
 		profile = *expected
 	}
-	pending := authority.NewFilePendingStore(filepath.Join(s.options.Home, "pending", name))
-	client, err := authority.NewHTTPClient(profile, pending, nil)
-	if err != nil {
-		return serviceBundle{}, err
-	}
-	remote, err := authority.NewRemoteAuthority(client)
+	remote, client, err := s.remoteForProfile(name, profile)
 	if err != nil {
 		return serviceBundle{}, err
 	}
 	return serviceBundle{authority: remote, id: profile.AuthorityID, remote: true, profile: &profile, profileName: name, client: client}, nil
+}
+
+func (s *Server) remoteForProfile(name string, profile config.Profile) (authority.Authority, *authority.HTTPClient, error) {
+	if profile.Name == "" {
+		profile.Name = name
+	}
+	s.mu.Lock()
+	if s.remotePool != nil {
+		if entry, ok := s.remotePool[name]; ok && entry.profile == profile {
+			s.mu.Unlock()
+			return entry.authority, entry.client, nil
+		}
+	}
+	s.mu.Unlock()
+
+	pending := authority.NewFilePendingStore(filepath.Join(s.options.Home, "pending", name))
+	client, err := authority.NewHTTPClient(profile, pending, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	remote, err := authority.NewRemoteAuthority(client)
+	if err != nil {
+		client.CloseIdleConnections()
+		return nil, nil, err
+	}
+
+	var replaced *authority.HTTPClient
+	s.mu.Lock()
+	if s.remotePool == nil {
+		s.remotePool = map[string]*pooledRemote{}
+	}
+	if entry, ok := s.remotePool[name]; ok {
+		if entry.profile == profile {
+			s.mu.Unlock()
+			client.CloseIdleConnections()
+			return entry.authority, entry.client, nil
+		}
+		replaced = entry.client
+	}
+	s.remotePool[name] = &pooledRemote{profile: profile, client: client, authority: remote}
+	s.mu.Unlock()
+	if replaced != nil {
+		replaced.CloseIdleConnections()
+	}
+	return remote, client, nil
+}
+
+func (s *Server) closeRemoteClients() {
+	s.mu.Lock()
+	seen := make(map[*authority.HTTPClient]struct{}, len(s.remotePool)+1)
+	clients := make([]*authority.HTTPClient, 0, len(s.remotePool)+1)
+	if s.remoteClient != nil {
+		seen[s.remoteClient] = struct{}{}
+		clients = append(clients, s.remoteClient)
+	}
+	for _, entry := range s.remotePool {
+		if entry != nil && entry.client != nil {
+			if _, ok := seen[entry.client]; !ok {
+				seen[entry.client] = struct{}{}
+				clients = append(clients, entry.client)
+			}
+		}
+	}
+	s.remotePool = map[string]*pooledRemote{}
+	s.mu.Unlock()
+	for _, client := range clients {
+		client.CloseIdleConnections()
+	}
 }
 
 func (s *Server) openAuthorityForHandle(ctx context.Context, ref string, h handle.Handle, write bool) (serviceBundle, error) {
@@ -480,7 +551,10 @@ func (s *Server) Call(ctx context.Context, name string, a map[string]any) (map[s
 	}
 	return toolSuccess(v), nil
 }
-func (s *Server) Close() { s.stopAllRenewals() }
+func (s *Server) Close() {
+	s.stopAllRenewals()
+	s.closeRemoteClients()
+}
 
 func (s *Server) guideError(err error) error {
 	classified := reason.As(err)

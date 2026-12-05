@@ -2,12 +2,29 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"math/rand/v2"
+	"os"
 	"time"
 
 	"github.com/brettinternet/worklease/internal/config"
 	"github.com/brettinternet/worklease/internal/handle"
 	"github.com/brettinternet/worklease/internal/lease"
 	"github.com/brettinternet/worklease/internal/reason"
+)
+
+const (
+	defaultRenewRetryBase = 200 * time.Millisecond
+	defaultRenewRetryMax  = 5 * time.Second
+)
+
+type renewOutcome int
+
+const (
+	renewSucceeded renewOutcome = iota
+	renewRetry
+	renewStop
 )
 
 type authorityBinding struct {
@@ -68,16 +85,27 @@ func stopRenewal(s *Server, ref string) {
 func (s *Server) renewLoop(r *runtimeLease) {
 	defer close(r.done)
 	defer s.markRenewalStopped(r)
+	retryAttempt := 0
 	for {
 		h, err := handle.Read(r.path)
 		if err != nil {
 			return
 		}
+		deadline := r.holdUntil
+		if h.ExpiresAt.Before(deadline) {
+			deadline = h.ExpiresAt
+		}
 		bundle, err := s.openAuthorityForHandle(r.ctx, r.ref, h, false)
 		if err != nil {
-			return
+			if isDefinitiveRenewalStop(err) {
+				return
+			}
+			if !s.waitRenewRetry(r, deadline, &retryAttempt) {
+				return
+			}
+			continue
 		}
-		now := time.Now()
+		now := s.now()
 		if bundle.remote {
 			if bundle.client == nil {
 				bundle.Close()
@@ -85,45 +113,56 @@ func (s *Server) renewLoop(r *runtimeLease) {
 			}
 			if _, err := bundle.client.Metadata(r.ctx); err != nil {
 				bundle.Close()
-				return
+				if isDefinitiveRenewalStop(err) {
+					return
+				}
+				if !s.waitRenewRetry(r, deadline, &retryAttempt) {
+					return
+				}
+				continue
 			}
 			now, err = bundle.client.Clock().UpperBound()
 			if err != nil {
 				bundle.Close()
-				return
+				if isDefinitiveRenewalStop(err) {
+					return
+				}
+				if !s.waitRenewRetry(r, deadline, &retryAttempt) {
+					return
+				}
+				continue
 			}
 		}
 		bundle.Close()
+		retryAttempt = 0
 		if !r.holdUntil.After(now) || !h.ExpiresAt.After(now) {
 			return
 		}
 		wait := h.ExpiresAt.Sub(now) / 2
-		if wait < time.Millisecond {
-			wait = time.Millisecond
-		}
-		t := time.NewTimer(wait)
-		select {
-		case <-r.stop:
-			t.Stop()
+		if !s.waitRenewDelay(r, wait) {
 			return
-		case <-r.ctx.Done():
-			t.Stop()
-			return
-		case <-t.C:
 		}
 		s.mu.Lock()
 		ttl := r.ttl
 		s.mu.Unlock()
 		if r.profile != nil {
-			if !s.renewRemote(r, ttl) {
+			switch s.renewRemote(r, ttl) {
+			case renewSucceeded:
+				retryAttempt = 0
+				continue
+			case renewRetry:
+				if !s.waitRenewRetry(r, deadline, &retryAttempt) {
+					return
+				}
+				continue
+			default:
 				return
 			}
-			continue
 		}
-		if !r.holdUntil.After(time.Now()) {
+		if !r.holdUntil.After(s.now()) {
 			return
 		}
-		remaining := time.Until(r.holdUntil)
+		remaining := r.holdUntil.Sub(s.now())
 		if ttl > remaining {
 			ttl = remaining
 		}
@@ -145,8 +184,8 @@ func (s *Server) renewLoop(r *runtimeLease) {
 			b.Close()
 			return
 		}
-		if err == nil && h.State == "ready" && h.HoldUntil.After(time.Now()) {
-			deadline := time.Now().UTC().Add(24 * time.Hour)
+		if err == nil && h.State == "ready" && h.HoldUntil.After(s.now()) {
+			deadline := s.now().UTC().Add(24 * time.Hour)
 			id := opID()
 			inputs := map[string]any{"kind": "heartbeat", "authorityId": h.AuthorityID, "claimId": h.ClaimID, "ttl": ttl.Microseconds(), "requestNotAfter": deadline.UnixMicro(), "holdUntil": h.HoldUntil.UTC().UnixMicro()}
 			h.State = "pending"
@@ -191,50 +230,186 @@ func (s *Server) renewLoop(r *runtimeLease) {
 		}
 	}
 }
-func (s *Server) renewRemote(r *runtimeLease, ttl time.Duration) bool {
-	if r.profile == nil {
+
+func (s *Server) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (s *Server) renewRetryDelay(attempt int) time.Duration {
+	base := s.renewRetryBase
+	if base <= 0 {
+		base = defaultRenewRetryBase
+	}
+	maxDelay := s.renewRetryMax
+	if maxDelay <= 0 {
+		maxDelay = defaultRenewRetryMax
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	delay := base
+	for i := 0; i < attempt && delay < maxDelay; i++ {
+		if delay > maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	return half + time.Duration(rand.Int64N(int64(delay-half)+1))
+}
+
+func (s *Server) waitRenewDelay(r *runtimeLease, d time.Duration) bool {
+	if d < time.Millisecond {
+		d = time.Millisecond
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-r.stop:
 		return false
+	case <-r.ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (s *Server) waitRenewRetry(r *runtimeLease, deadline time.Time, attempt *int) bool {
+	now := s.now()
+	if !deadline.After(now) {
+		return false
+	}
+	delay := s.renewRetryDelay(*attempt)
+	*attempt++
+	if remaining := deadline.Sub(now); delay > remaining {
+		delay = remaining
+	}
+	if !s.waitRenewDelay(r, delay) {
+		return false
+	}
+	return deadline.After(s.now())
+}
+
+func isDefinitiveRenewalStop(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if reason.OwnershipRenewalFailure(err) {
+		return true
+	}
+	if classified := reason.As(err); classified != nil {
+		switch classified.Reason {
+		case reason.ReasonConfigInvalid, reason.ReasonCredentialUnsafe, reason.ReasonCredentialMalformed, reason.ReasonInvalidArgument, reason.ReasonRecoveryRequired, reason.ReasonReplayExpired, reason.ReasonHandleMalformed, reason.ReasonHandleUnsafe:
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) renewRemote(r *runtimeLease, ttl time.Duration) renewOutcome {
+	if r.profile == nil {
+		return renewStop
 	}
 	b, err := s.openNamedAuthority(r.ctx, r.profileName, r.profile, true)
 	if err != nil {
-		return false
+		if isDefinitiveRenewalStop(err) {
+			return renewStop
+		}
+		return renewRetry
 	}
 	defer b.Close()
 	h, err := handle.Read(r.path)
-	if err != nil || h.State != "ready" || h.PendingRequest != nil || h.AuthorityID != b.id || h.RestoreID != b.profile.RestoreID {
-		return false
-	}
-	if _, err := b.client.Metadata(r.ctx); err != nil {
-		return false
-	}
-	authorityNow, err := b.client.Clock().UpperBound()
-	if err != nil || !h.HoldUntil.After(authorityNow) {
-		return false
-	}
-	remaining := h.HoldUntil.Sub(authorityNow)
-	if ttl > remaining {
-		ttl = remaining
-	}
-	if ttl < time.Second {
-		return false
-	}
-	id := opID()
-	creds := lease.Credentials{AuthorityID: h.AuthorityID, ClaimID: h.ClaimID, Token: h.Token, Revision: h.Revision, HandlePath: r.path, CredentialPath: b.profile.Credential.Path}
-	receipt, err := b.authority.Heartbeat(r.ctx, creds, lease.Renew{OperationID: id, TTL: ttl})
 	if err != nil {
-		if reason.DefinitiveNoCommit(err) {
-			clearRemotePending(r.path)
+		if isDefinitiveRenewalStop(err) {
+			return renewStop
 		}
-		return false
+		return renewRetry
+	}
+	if h.AuthorityID != b.id || h.RestoreID != b.profile.RestoreID {
+		return renewStop
+	}
+	var receipt lease.Receipt
+	if h.State != "ready" || h.PendingRequest != nil {
+		if h.PendingRequest == nil || h.PendingRequest.Kind != "heartbeat" {
+			return renewStop
+		}
+		resp, replayErr := b.client.ReplayHandle(r.ctx, r.path)
+		if replayErr != nil {
+			if reason.DefinitiveNoCommit(replayErr) {
+				clearRemotePending(r.path)
+			}
+			if isDefinitiveRenewalStop(replayErr) {
+				return renewStop
+			}
+			return renewRetry
+		}
+		if err := json.Unmarshal(resp.Result, &receipt); err != nil {
+			return renewStop
+		}
+	} else {
+		if _, err := b.client.Metadata(r.ctx); err != nil {
+			if isDefinitiveRenewalStop(err) {
+				return renewStop
+			}
+			return renewRetry
+		}
+		authorityNow, err := b.client.Clock().UpperBound()
+		if err != nil {
+			if isDefinitiveRenewalStop(err) {
+				return renewStop
+			}
+			return renewRetry
+		}
+		if !h.HoldUntil.After(authorityNow) {
+			return renewStop
+		}
+		remaining := h.HoldUntil.Sub(authorityNow)
+		if ttl > remaining {
+			ttl = remaining
+		}
+		if ttl < time.Second {
+			return renewStop
+		}
+		id := opID()
+		creds := lease.Credentials{AuthorityID: h.AuthorityID, ClaimID: h.ClaimID, Token: h.Token, Revision: h.Revision, HandlePath: r.path, CredentialPath: b.profile.Credential.Path}
+		receipt, err = b.authority.Heartbeat(r.ctx, creds, lease.Renew{OperationID: id, TTL: ttl})
+		if err != nil {
+			if reason.DefinitiveNoCommit(err) {
+				clearRemotePending(r.path)
+			}
+			if isDefinitiveRenewalStop(err) {
+				return renewStop
+			}
+			return renewRetry
+		}
 	}
 	lock, err := handle.AcquireLock(r.ctx, r.path+".lock")
 	if err != nil {
-		return false
+		if isDefinitiveRenewalStop(err) {
+			return renewStop
+		}
+		return renewRetry
 	}
 	defer lock.Close()
 	current, err := lock.Read(r.path)
 	if err != nil {
-		return false
+		if isDefinitiveRenewalStop(err) {
+			return renewStop
+		}
+		return renewRetry
+	}
+	if receipt.Revision > current.Revision {
+		current.Revision = receipt.Revision
 	}
 	if raw, ok := receipt.Result["expiresAt"].(string); ok {
 		current.ExpiresAt, _ = time.Parse(time.RFC3339Nano, raw)
@@ -242,7 +417,10 @@ func (s *Server) renewRemote(r *runtimeLease, ttl time.Duration) bool {
 	if current.ExpiresAt.After(current.HoldUntil) {
 		current.ExpiresAt = current.HoldUntil
 	}
-	return lock.Write(r.path, current) == nil
+	if err := lock.Write(r.path, current); err != nil {
+		return renewStop
+	}
+	return renewSucceeded
 }
 
 func (s *Server) markRenewalStopped(r *runtimeLease) {

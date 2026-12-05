@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -451,5 +453,170 @@ func TestHandleStagingHonorsCanceledContextWhileLockHeld(t *testing.T) {
 	_, err = client.Call(ctx, RequestSpec{Path: "/v1/claims/heartbeat", Kind: "heartbeat", RequestID: strings.Repeat("d", 32), Body: []byte(`{"requestNotAfter":"2099-01-01T00:00:00Z"}`), Mutating: true, HandlePath: handlePath, ClaimID: strings.Repeat("a", 32)})
 	if err == nil {
 		t.Fatal("staging succeeded without the handle lock")
+	}
+}
+
+type closeTrackingTransport struct {
+	fn     func(*http.Request) (*http.Response, error)
+	closed atomic.Int32
+}
+
+func (t *closeTrackingTransport) RoundTrip(r *http.Request) (*http.Response, error) { return t.fn(r) }
+func (t *closeTrackingTransport) CloseIdleConnections()                             { t.closed.Add(1) }
+
+func TestHTTPClientDefaultTimeoutWatchHeadroomAndCloseIdle(t *testing.T) {
+	t.Parallel()
+	p := profileForTest(t)
+	if err := handle.StoreCredential(p.Credential.Path, strings.Repeat("9", 64)); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	okBody := fmt.Sprintf(`{"ok":true,"protocolVersion":"worklease-http/1","authorityId":%q,"restoreId":%q,"authorityTime":%q,"result":{}}`, p.AuthorityID, p.RestoreID, now.Format(time.RFC3339Nano))
+
+	var seenRemaining time.Duration
+	transport := &closeTrackingTransport{fn: func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok {
+			return nil, errors.New("missing request deadline")
+		}
+		seenRemaining = time.Until(deadline)
+		return response(200, okBody), nil
+	}}
+	client, err := NewHTTPClient(p, NewFilePendingStore(t.TempDir()), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Clock().Sample(now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ordinary RPC gets a bounded default deadline (~30s).
+	if _, err := client.Call(context.Background(), RequestSpec{Path: "/v1/claims/list", Kind: "list"}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if seenRemaining <= 20*time.Second || seenRemaining > defaultHTTPRequestTimeout+time.Second {
+		t.Fatalf("ordinary RPC deadline remaining=%s, want ~%s", seenRemaining, defaultHTTPRequestTimeout)
+	}
+
+	// /v1/watch gets watch timeout + headroom when longer than the default timeout.
+	watchBody, _ := json.Marshal(map[string]any{"timeoutMicros": (60 * time.Second).Microseconds()})
+	if _, err := client.Call(context.Background(), RequestSpec{Path: "/v1/watch", Kind: "watch", Body: watchBody}); err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	wantWatch := 60*time.Second + defaultWatchTimeoutHeadroom
+	if seenRemaining < wantWatch-2*time.Second || seenRemaining > wantWatch+time.Second {
+		t.Fatalf("watch deadline remaining=%s, want ~%s", seenRemaining, wantWatch)
+	}
+
+	// A timed-out mutating call reports unknown-outcome with commitState: unknown and retains pending state.
+	blockingTransport := &closeTrackingTransport{fn: func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}}
+	pendingStore := NewFilePendingStore(t.TempDir())
+	timeoutClient, err := NewHTTPClient(p, pendingStore, blockingTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeoutClient.requestTimeout = 20 * time.Millisecond
+	if err := timeoutClient.Clock().Sample(now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// Read timeout surfaces as remote-transport-failure with transport=timeout.
+	_, err = timeoutClient.Call(context.Background(), RequestSpec{Path: "/v1/claims/list", Kind: "list"})
+	classified := reason.As(err)
+	if classified == nil || classified.Reason != reason.ReasonRemoteTransportFailure || classified.Details["transport"] != "timeout" {
+		t.Fatalf("read timeout=%#v", err)
+	}
+	// Mutating timeout surfaces as unknown-outcome / commitState: unknown and keeps pending record.
+	reqID := strings.Repeat("f", 32)
+	_, err = timeoutClient.Call(context.Background(), RequestSpec{Path: "/v1/claims/release", Kind: "release", RequestID: reqID, Body: []byte(`{"requestNotAfter":"2099-01-01T00:00:00Z"}`), Mutating: true})
+	classified = reason.As(err)
+	if classified == nil || classified.Reason != reason.ReasonUnknownOutcome || classified.Details["commitState"] != "unknown" {
+		t.Fatalf("mutating timeout=%#v", err)
+	}
+	if _, loadErr := pendingStore.Load(reqID); loadErr != nil {
+		t.Fatalf("timed-out mutating request was not retained: %v", loadErr)
+	}
+
+	// Close() closes idle connections on the underlying transport.
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if transport.closed.Load() != 1 {
+		t.Fatalf("CloseIdleConnections calls=%d, want 1", transport.closed.Load())
+	}
+}
+
+func TestActivateGrantHandlePreservesPendingExpectedRestoreID(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if err := handle.EnsureOwnerPrivateDir(root); err != nil {
+		t.Fatal(err)
+	}
+	handlePath := filepath.Join(root, "claim.json")
+	authorityID := strings.Repeat("a", 32)
+	claimID := strings.Repeat("b", 32)
+	expectedRestoreID := strings.Repeat("c", 32)
+	reqBody, err := json.Marshal(map[string]any{
+		"authorityId": authorityID,
+		"claimId":     claimID,
+		"agentId":     "agent-1",
+		"sessionId":   "session-1",
+		"workKey":     "work-1",
+		"resources":   []string{"coordination:restore-fallback"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(reqBody)
+	initial := handle.Handle{
+		SchemaVersion: handle.RemoteSchemaVersion,
+		AuthorityID:   authorityID,
+		RestoreID:     "", // intentionally empty to exercise PendingRequest.ExpectedRestoreID fallback
+		ClaimID:       claimID,
+		Token:         strings.Repeat("d", 64),
+		Resources:     []string{"coordination:restore-fallback"},
+		AgentID:       "agent-1",
+		SessionID:     "session-1",
+		State:         "pending",
+		PendingRequest: &handle.PendingRequest{
+			OperationID:       claimID,
+			Kind:              "acquire",
+			AuthorityID:       authorityID,
+			ClaimID:           claimID,
+			ExpectedRestoreID: expectedRestoreID,
+			RequestHash:       hex.EncodeToString(sum[:]),
+			RequestNotAfter:   time.Now().UTC().Add(time.Hour),
+			Request:           reqBody,
+			Inputs:            map[string]any{"expectedRestoreId": expectedRestoreID},
+		},
+	}
+	if err := handle.Write(handlePath, initial); err != nil {
+		t.Fatal(err)
+	}
+	grant := lease.Grant{
+		AuthorityID: authorityID,
+		RestoreID:   "", // intentionally empty on grant
+		ClaimID:     claimID,
+		Revision:    1,
+		Resources:   []string{"coordination:restore-fallback"},
+		ExpiresAt:   time.Now().UTC().Add(time.Minute),
+		AgentID:     "agent-1",
+		SessionID:   "session-1",
+		WorkKey:     "work-1",
+	}
+	if err := activateGrantHandle(handlePath, grant); err != nil {
+		t.Fatalf("activateGrantHandle: %v", err)
+	}
+	got, err := handle.Read(handlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != "ready" || got.PendingRequest != nil {
+		t.Fatalf("activated handle state=%q pending=%#v", got.State, got.PendingRequest)
+	}
+	if got.RestoreID != expectedRestoreID {
+		t.Fatalf("RestoreID=%q, want %q", got.RestoreID, expectedRestoreID)
 	}
 }
