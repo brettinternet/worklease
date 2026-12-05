@@ -305,7 +305,7 @@ func TestCanonicalCommandHelpPathsFlagsAndExamples(t *testing.T) {
 		{path: "server bootstrap-reissue", example: "worklease server bootstrap-reissue --home DIR --bootstrap-invite-file FILE", flags: []string{"server-config", "bootstrap-invite-file"}},
 		{path: "server reset", example: "worklease server reset --home DIR --confirm-reset", flags: []string{"server-config", "bootstrap-invite-file", "confirm-reset", "force", "unresolved-export"}},
 		{path: "server retire", example: "worklease server retire --home DIR --confirm-retire", flags: []string{"server-config", "confirm-retire", "force", "unresolved-export"}},
-		{path: "serve", example: "worklease serve", flags: []string{"server-config", "allow-insecure-http"}},
+		{path: "serve", example: "worklease serve", flags: []string{"server-config", "allow-insecure-http", "log-format", "metrics-listen"}},
 		{path: "mcp", example: "worklease mcp", flags: []string{}},
 	}
 	for _, test := range tests {

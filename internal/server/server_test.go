@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -264,7 +264,7 @@ func TestServeReportsBoundAddressTransportAndAdvertisedEndpoint(t *testing.T) {
 	srv.http.Addr = "127.0.0.1:0"
 	srv.cfg.AdvertisedEndpoint = "http://worklease.example:8443"
 	var logs bytes.Buffer
-	srv.logger = log.New(&logs, "", 0)
+	srv.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx, true) }()
@@ -290,11 +290,11 @@ func TestServeTLSFailureDoesNotReportReadiness(t *testing.T) {
 		}
 	}
 	var logs bytes.Buffer
-	srv.logger = log.New(&logs, "", 0)
+	srv.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	if err := srv.Serve(context.Background(), false); err == nil {
 		t.Fatal("invalid TLS material unexpectedly served")
 	}
-	if strings.Contains(logs.String(), "listening address=") {
+	if strings.Contains(logs.String(), "msg=listening") {
 		t.Fatalf("TLS failure implied readiness: %s", logs.String())
 	}
 }
@@ -977,8 +977,8 @@ func TestScheduledGCConfigAndLifecycle(t *testing.T) {
 	cfg.Listen = "127.0.0.1:0"
 	cfg.GCInterval = "20ms"
 	cfg.GCRetentionDays = 1
-	var logs bytes.Buffer
-	srv, err := New(context.Background(), cfg, true, log.New(&logs, "", 0))
+	logs := &lockedBuffer{}
+	srv, err := New(context.Background(), cfg, true, slog.New(slog.NewTextHandler(logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

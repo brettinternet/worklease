@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1614,5 +1616,104 @@ func TestGuidedServerInitRefusesStagedBootstrapSecret(t *testing.T) {
 		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("rejected guided init created %s: %v", path, statErr)
 		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServeLogFormatAndMetricsListenFlags(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	t.Setenv("WORKLEASE_SERVER_CONFIG", "")
+	var initOut, initErr bytes.Buffer
+	if err := Run(context.Background(), []string{"worklease", "server", "init"}, "test", "unknown", "unknown", &initOut, &initErr); err != nil {
+		t.Fatalf("server init: %v stderr=%s", err, initErr.String())
+	}
+	configPath := filepath.Join(root, "config", "worklease", "server.yaml")
+	contents, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents = []byte(strings.Replace(string(contents), "127.0.0.1:8443", "127.0.0.1:0", 1))
+	if err := os.WriteFile(configPath, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject invalid --log-format.
+	var badOut, badErr bytes.Buffer
+	if err := Run(context.Background(), []string{"worklease", "serve", "--log-format", "xml"}, "test", "unknown", "unknown", &badOut, &badErr); err == nil {
+		t.Fatal("invalid --log-format was accepted")
+	}
+
+	serveCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	var serveOut syncBuffer
+	var serveErr syncBuffer
+	go func() {
+		serveDone <- Run(serveCtx, []string{"worklease", "serve", "--log-format", "json", "--metrics-listen", "127.0.0.1:0"}, "test", "unknown", "unknown", &serveOut, &serveErr)
+	}()
+
+	var metricsAddr string
+	deadline := time.Now().Add(3 * time.Second)
+	for metricsAddr == "" {
+		select {
+		case serveErrVal := <-serveDone:
+			t.Fatalf("serve exited early: %v stderr=%s", serveErrVal, serveErr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve did not emit metrics listening JSON log; stderr=%s", serveErr.String())
+		}
+		for _, line := range strings.Split(strings.TrimSpace(serveErr.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var entry map[string]any
+			if json.Unmarshal([]byte(line), &entry) == nil && entry["msg"] == "metrics listening" {
+				if addr, ok := entry["address"].(string); ok {
+					metricsAddr = addr
+					break
+				}
+			}
+		}
+		if metricsAddr == "" {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	resp, err := (&http.Client{Timeout: time.Second}).Get("http://" + metricsAddr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d", resp.StatusCode)
+	}
+	var body bytes.Buffer
+	_, _ = body.ReadFrom(resp.Body)
+	if !strings.Contains(body.String(), "worklease_tls_cert_expiry_remaining_seconds ") {
+		t.Fatalf("expected TLS cert expiry metric in /metrics output:\n%s", body.String())
+	}
+
+	cancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("serve shutdown: %v stderr=%s", err, serveErr.String())
 	}
 }

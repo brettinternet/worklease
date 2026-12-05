@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -39,6 +40,22 @@ func (s *Server) handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	reason string
+}
+
+type requestMetaKey struct{}
+
+type requestMeta struct {
+	installationID string
+}
+
+func recordInstallationID(ctx context.Context, id string) {
+	if id == "" {
+		return
+	}
+	if meta, ok := ctx.Value(requestMetaKey{}).(*requestMeta); ok && meta != nil {
+		meta.installationID = id
+	}
 }
 
 func (w *statusWriter) WriteHeader(status int) {
@@ -53,15 +70,42 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	w = &statusWriter{ResponseWriter: w}
+	sw := &statusWriter{ResponseWriter: w}
+	w = sw
+	meta := &requestMeta{}
+	r = r.WithContext(context.WithValue(r.Context(), requestMetaKey{}, meta))
 	start := time.Now()
 	route := routeTemplate(r.URL.Path)
 	defer func() {
+		status := responseStatus(w)
+		reasonCode := sw.reason
+		duration := time.Since(start)
 		protocol := "unsupported"
 		if r.Header.Get("Worklease-Protocol-Version") == ProtocolVersion {
 			protocol = ProtocolVersion
 		}
-		s.logger.Printf("method=%s route=%s status=%d duration=%s protocol=%s", r.Method, route, responseStatus(w), time.Since(start), protocol)
+		s.metrics.recordRequest(route, status, reasonCode)
+		attrs := make([]slog.Attr, 0, 7)
+		attrs = append(attrs,
+			slog.String("method", r.Method),
+			slog.String("route", route),
+			slog.Int("status", status),
+			slog.Duration("duration", duration),
+			slog.String("protocol", protocol),
+		)
+		if reasonCode != "" {
+			attrs = append(attrs, slog.String("reason", reasonCode))
+		}
+		if meta.installationID != "" {
+			attrs = append(attrs, slog.String("installationId", meta.installationID))
+		}
+		level := slog.LevelInfo
+		if status >= http.StatusInternalServerError {
+			level = slog.LevelError
+		} else if status >= http.StatusBadRequest {
+			level = slog.LevelWarn
+		}
+		s.logger.LogAttrs(r.Context(), level, "request", attrs...)
 	}()
 	if r.URL.RawQuery != "" {
 		s.fail(w, reason.Invalid("query parameters are not supported"))
@@ -194,6 +238,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		result, err = s.recoveryStatus(r.Context(), r, body)
 	case "/v1/admin/recovery/reopen":
 		result, err = s.reopen(r.Context(), r, body)
+	case "/v1/admin/metrics":
+		result, err = s.adminMetrics(r.Context(), r, body)
 	default:
 		s.fail(w, reason.New(reason.ReasonInvalidPath, "route is invalid"))
 		return
@@ -232,7 +278,7 @@ func hasBody(r *http.Request) bool {
 
 func knownRoute(path string) bool {
 	switch path {
-	case "/v1/enroll", "/v1/installations/self", "/v1/claims/acquire", "/v1/claims/status", "/v1/claims/list", "/v1/claims/heartbeat", "/v1/claims/checkpoint", "/v1/claims/release", "/v1/claims/transfer", "/v1/claims/verify", "/v1/operations/begin", "/v1/operations/renew", "/v1/operations/complete", "/v1/operations/inspect", "/v1/operations/reconcile", "/v1/events", "/v1/history", "/v1/watch", "/v1/admin/gc", "/v1/admin/invites/issue", "/v1/admin/installations/list", "/v1/admin/installations/revoke", "/v1/admin/claims/revoke", "/v1/admin/recovery/status", "/v1/admin/recovery/reopen":
+	case "/v1/enroll", "/v1/installations/self", "/v1/claims/acquire", "/v1/claims/status", "/v1/claims/list", "/v1/claims/heartbeat", "/v1/claims/checkpoint", "/v1/claims/release", "/v1/claims/transfer", "/v1/claims/verify", "/v1/operations/begin", "/v1/operations/renew", "/v1/operations/complete", "/v1/operations/inspect", "/v1/operations/reconcile", "/v1/events", "/v1/history", "/v1/watch", "/v1/admin/gc", "/v1/admin/invites/issue", "/v1/admin/installations/list", "/v1/admin/installations/revoke", "/v1/admin/claims/revoke", "/v1/admin/recovery/status", "/v1/admin/recovery/reopen", "/v1/admin/metrics":
 		return true
 	default:
 		return false
@@ -240,15 +286,7 @@ func knownRoute(path string) bool {
 }
 
 func routeTemplate(path string) string {
-	if strings.HasPrefix(path, "/v1/") {
-		for _, x := range []string{"/claims/", "/operations/", "/admin/"} {
-			if i := strings.Index(path, x); i >= 0 {
-				return path[:i] + x + "{operation}"
-			}
-		}
-		return "/v1/{operation}"
-	}
-	if path == "/healthz" || path == "/.well-known/worklease" {
+	if path == "/healthz" || path == "/.well-known/worklease" || knownRoute(path) {
 		return path
 	}
 	return "unknown"
@@ -481,6 +519,9 @@ func (s *Server) failStatus(w http.ResponseWriter, err error, status int) {
 		e = reason.New(reason.ReasonCancelled, "request was cancelled")
 	} else if e == nil {
 		e = reason.New(reason.ReasonInternal, "internal server error")
+	}
+	if sw, ok := w.(*statusWriter); ok {
+		sw.reason = e.Reason
 	}
 	details := map[string]any{}
 	for k, v := range e.Details {

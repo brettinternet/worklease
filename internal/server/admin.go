@@ -7,6 +7,7 @@ import (
 
 	"github.com/brettinternet/worklease/internal/lease"
 	"github.com/brettinternet/worklease/internal/reason"
+	"github.com/brettinternet/worklease/internal/store"
 )
 
 type inviteWire struct {
@@ -150,4 +151,29 @@ func (s *Server) reopen(ctx context.Context, r *http.Request, b []byte) (any, er
 		return nil, e
 	}
 	return s.service.ReopenRecovery(ctx, a, lease.ReopenRequest{OperationID: q.OperationID, RequestNotAfter: d, ExpectedRecoveryRevision: q.ExpectedRecoveryRevision, Attestation: q.Attestation})
+}
+
+func (s *Server) adminMetrics(ctx context.Context, r *http.Request, b []byte) (any, error) {
+	var q authWire
+	if e := decode(b, &q); e != nil {
+		return nil, e
+	}
+	a, e := s.authenticated(r, b, "admin")
+	if e != nil {
+		return nil, e
+	}
+	check := s.service.RemoteActorTransactionCheck(&a, "admin")
+	var activeClaims int64
+	now := s.service.ResponseContext().AuthorityTime.UnixMicro()
+	if e := s.store.Read(ctx, func(tx *store.Tx) error {
+		if err := check(ctx, tx); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT count(*) FROM claims WHERE expires_at>?`, now).Scan(&activeClaims)
+	}); e != nil {
+		return nil, e
+	}
+	recordInstallationID(ctx, a.InstallationID)
+	snap, _ := s.metricsSnapshotWithRouteStatus(activeClaims)
+	return snap, nil
 }

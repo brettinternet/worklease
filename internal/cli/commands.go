@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"log"
 	"os"
 	"strings"
 	"time"
@@ -351,7 +350,9 @@ func newCommands(s *boundary) []*urfavecli.Command {
 	server := serverCommands(s)
 	serve := jsonless("serve", "serve a hosted remote authority", "worklease serve\n  worklease serve --server-config server.yaml",
 		&urfavecli.StringFlag{Name: "server-config", Usage: "deployment server configuration `FILE` [$WORKLEASE_SERVER_CONFIG]"},
-		&urfavecli.BoolFlag{Name: "allow-insecure-http", Usage: "allow cleartext HTTP on the configured listen address"})
+		&urfavecli.BoolFlag{Name: "allow-insecure-http", Usage: "allow cleartext HTTP on the configured listen address"},
+		&urfavecli.StringFlag{Name: "log-format", Usage: "structured log `FORMAT` (text or json)"},
+		&urfavecli.StringFlag{Name: "metrics-listen", Usage: "optional `HOST:PORT` listener for Prometheus /metrics"})
 	serve.Action = func(ctx context.Context, cmd *urfavecli.Command) error {
 		path, err := serverConfigPath(cmd)
 		if err != nil {
@@ -364,19 +365,29 @@ func newCommands(s *boundary) []*urfavecli.Command {
 		if err != nil {
 			return s.handle(cmd, err)
 		}
+		if format := strings.TrimSpace(cmd.String("log-format")); format != "" {
+			cfg.LogFormat = format
+		}
+		if metricsListen := strings.TrimSpace(cmd.String("metrics-listen")); metricsListen != "" {
+			cfg.MetricsListen = metricsListen
+		}
+		logger, err := workleaseserver.NewLogger(s.errWriter, cfg.LogFormat)
+		if err != nil {
+			return s.handle(cmd, err)
+		}
 		allowInsecureHTTP := cmd.Bool("allow-insecure-http") || cfg.AllowInsecureHTTP
 		if allowInsecureHTTP {
 			if _, err := fmt.Fprintln(s.errWriter, insecureHTTPWarning); err != nil {
 				return err
 			}
 		}
-		srv, err := workleaseserver.New(ctx, cfg, allowInsecureHTTP, log.New(s.errWriter, "", 0))
+		srv, err := workleaseserver.New(ctx, cfg, allowInsecureHTTP, logger)
 		if err != nil {
 			return s.handle(cmd, err)
 		}
 		return srv.Serve(ctx, allowInsecureHTTP)
 	}
-	usageText(serve, "worklease serve [--server-config FILE] [--allow-insecure-http]")
+	usageText(serve, "worklease serve [--server-config FILE] [--allow-insecure-http] [--log-format FORMAT] [--metrics-listen HOST:PORT]")
 	detail(serve, "Serve one marked hosted authority using --server-config, WORKLEASE_SERVER_CONFIG, or the default user configuration. TLS is required unless insecure HTTP is explicitly enabled by the file or flag.")
 	all := append(commands, runsCommand(s), policy, op, handleCommand, instructions, setup)
 	all = append(all, profileCommands(s)...)

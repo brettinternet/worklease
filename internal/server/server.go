@@ -5,8 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"io"
-	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -58,6 +57,8 @@ type Config struct {
 	AuthenticatedRate         int      `yaml:"authenticatedRate"`
 	MaxConcurrentWatches      int      `yaml:"maxConcurrentWatches"`
 	MaxWatchesPerInstallation int      `yaml:"maxWatchesPerInstallation"`
+	LogFormat                 string   `yaml:"logFormat"`
+	MetricsListen             string   `yaml:"metricsListen"`
 	AllowInsecureHTTP         bool     `yaml:"allowInsecureHTTP"`
 	RateLimits                struct {
 		Health        int `yaml:"health"`
@@ -98,6 +99,7 @@ func LoadConfig(path string) (Config, error) {
 		"gcInterval": true, "gcRetentionDays": true,
 		"healthRate": true, "metadataRate": true, "enrollmentRate": true,
 		"authenticatedRate": true, "maxConcurrentWatches": true, "maxWatchesPerInstallation": true,
+		"logFormat": true, "metricsListen": true,
 		"allowInsecureHTTP": true, "rateLimits": true,
 	}
 	seen := map[string]bool{}
@@ -293,6 +295,18 @@ func validateConfig(c Config, allowInsecureHTTP bool) error {
 			return reason.New(reason.ReasonConfigInvalid, "gcRetentionDays must be greater than 0 and at most 36500")
 		}
 	}
+	if format := normalizeLogFormat(c.LogFormat); format != "" && format != "text" && format != "json" {
+		return reason.New(reason.ReasonConfigInvalid, "logFormat must be text or json")
+	}
+	if metricsAddr := strings.TrimSpace(c.MetricsListen); metricsAddr != "" {
+		metricsHost, metricsPort, err := net.SplitHostPort(metricsAddr)
+		if err != nil || metricsHost == "" {
+			return reason.New(reason.ReasonConfigInvalid, "metricsListen must be HOST:PORT")
+		}
+		if metricsPort != "0" && metricsAddr == strings.TrimSpace(c.Listen) {
+			return reason.New(reason.ReasonConfigInvalid, "metricsListen must not match listen")
+		}
+	}
 	if !allowInsecureHTTP && (c.TLSCert == "" || c.TLSKey == "") {
 		return reason.New(reason.ReasonConfigInvalid, "TLS certificate and key are required")
 	}
@@ -315,18 +329,22 @@ type Server struct {
 	lock            *store.HostedLock
 	changes         *watch.Broadcaster
 	http            *http.Server
+	metricsHTTP     *http.Server
 	cancel          context.CancelFunc
 	rates           *limiter
 	watches         *watchLimiter
-	logger          *log.Logger
+	metrics         *serverMetrics
+	logger          *slog.Logger
 	shutdown        time.Duration
 	maxTTL          time.Duration
 	maxHold         time.Duration
 	gcInterval      time.Duration
 	gcRetentionDays float64
+	tlsMu           sync.RWMutex
+	tlsNotAfter     time.Time
 }
 
-func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Logger) (*Server, error) {
+func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *slog.Logger) (*Server, error) {
 	if err := validateConfig(cfg, allowInsecureHTTP); err != nil {
 		return nil, err
 	}
@@ -358,7 +376,7 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 		shutdown = 30 * time.Second
 	}
 	if logger == nil {
-		logger = log.New(io.Discard, "", 0)
+		logger = slog.New(slog.DiscardHandler)
 	}
 	authRate := cfg.AuthenticatedRate
 	if authRate == 0 {
@@ -380,6 +398,7 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 			},
 		},
 		watches:         newWatchLimiter(cfg.MaxConcurrentWatches, cfg.MaxWatchesPerInstallation),
+		metrics:         newServerMetrics(),
 		logger:          logger,
 		shutdown:        shutdown,
 		maxTTL:          ttl,
@@ -387,7 +406,15 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 		gcInterval:      gcInterval,
 		gcRetentionDays: cfg.GCRetentionDays,
 	}
+	if !allowInsecureHTTP && cfg.TLSCert != "" {
+		if notAfter, ok := loadCertNotAfter(cfg.TLSCert); ok {
+			s.setTLSCertNotAfter(notAfter)
+		}
+	}
 	s.http = &http.Server{Addr: cfg.Listen, Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	if metricsAddr := strings.TrimSpace(cfg.MetricsListen); metricsAddr != "" {
+		s.metricsHTTP = &http.Server{Addr: metricsAddr, Handler: s.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8 << 10}
+	}
 	return s, nil
 }
 
@@ -415,15 +442,27 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 			_ = listener.Close()
 			return loadErr
 		}
+		if notAfter, ok := certNotAfterFromTLS(certificate); ok {
+			s.setTLSCertNotAfter(notAfter)
+		}
 		transport = "https"
 		tlsConfig := &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
 		serveListener = tls.NewListener(listener, tlsConfig)
+	}
+	var metricsListener net.Listener
+	if s.metricsHTTP != nil {
+		metricsListener, err = net.Listen("tcp", s.metricsHTTP.Addr)
+		if err != nil {
+			_ = serveListener.Close()
+			return err
+		}
+		s.metricsHTTP.BaseContext = func(net.Listener) context.Context { return requestCtx }
 	}
 	endpoint := strings.TrimSpace(s.cfg.AdvertisedEndpoint)
 	if endpoint == "" {
 		endpoint = transport + "://" + listener.Addr().String()
 	}
-	s.logger.Printf("listening address=%s transport=%s advertisedEndpoint=%s", listener.Addr().String(), transport, endpoint)
+	s.logger.Info("listening", "address", listener.Addr().String(), "transport", transport, "advertisedEndpoint", endpoint)
 	var gcWG sync.WaitGroup
 	var cancelGC context.CancelFunc
 	if s.gcInterval > 0 {
@@ -433,7 +472,7 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		if retentionDays == 0 {
 			retentionDays = gc.DefaultRetentionDays
 		}
-		s.logger.Printf("scheduled gc enabled interval=%s retentionDays=%g", s.gcInterval, retentionDays)
+		s.logger.Info("scheduled gc enabled", "interval", s.gcInterval, "retentionDays", retentionDays)
 		gcWG.Add(1)
 		go func() {
 			defer gcWG.Done()
@@ -444,10 +483,29 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 			gcWG.Wait()
 		}()
 	}
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- s.http.Serve(serveListener) }()
+	if metricsListener != nil {
+		s.logger.Info("metrics listening", "address", metricsListener.Addr().String())
+		go func() { errc <- s.metricsHTTP.Serve(metricsListener) }()
+	}
+	shutdownServers := func() {
+		shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), s.shutdown)
+		err := s.http.Shutdown(shutdownCtx)
+		if s.metricsHTTP != nil {
+			if metricsErr := s.metricsHTTP.Shutdown(shutdownCtx); metricsErr != nil {
+				_ = s.metricsHTTP.Close()
+			}
+		}
+		stopShutdown()
+		if err != nil {
+			cancelRequests()
+			_ = s.http.Close()
+		}
+	}
 	select {
 	case err := <-errc:
+		shutdownServers()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -458,13 +516,7 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		}
 		// First stop admission and allow ordinary in-flight requests to drain.
 		// At the bounded deadline, cancel long polls and force-close stragglers.
-		shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), s.shutdown)
-		err := s.http.Shutdown(shutdownCtx)
-		stopShutdown()
-		if err != nil {
-			cancelRequests()
-			_ = s.http.Close()
-		}
+		shutdownServers()
 		select {
 		case serveErr := <-errc:
 			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -473,6 +525,9 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		case <-time.After(s.shutdown):
 			cancelRequests()
 			_ = s.http.Close()
+			if s.metricsHTTP != nil {
+				_ = s.metricsHTTP.Close()
+			}
 		}
 		return nil
 	}
@@ -513,7 +568,7 @@ func (s *Server) runScheduledGCTick(ctx context.Context) {
 	})
 	if err != nil {
 		if ctx.Err() == nil {
-			s.logger.Printf("scheduled gc failed: %v", err)
+			s.logger.Error("scheduled gc failed", "error", err)
 		}
 		return
 	}
@@ -521,7 +576,7 @@ func (s *Server) runScheduledGCTick(ctx context.Context) {
 		return
 	}
 	if len(result.Retired) > 0 || len(result.Collected) > 0 {
-		s.logger.Printf("scheduled gc applied retired=%d collected=%d prunedThrough=%s", sumSummaries(result.Retired), sumSummaries(result.Collected), result.PrunedThrough)
+		s.logger.Info("scheduled gc applied", "retired", sumSummaries(result.Retired), "collected", sumSummaries(result.Collected), "prunedThrough", result.PrunedThrough)
 	}
 }
 
@@ -536,6 +591,9 @@ func sumSummaries(values map[string]gc.Summary) int {
 func (s *Server) Close() error {
 	if s.cancel != nil {
 		s.cancel()
+	}
+	if s.metricsHTTP != nil {
+		_ = s.metricsHTTP.Close()
 	}
 	if s.http != nil {
 		_ = s.http.Close()
@@ -695,6 +753,15 @@ func (w *watchLimiter) release(installationID string) {
 	} else {
 		w.activeByInstall[installationID] = n - 1
 	}
+}
+
+func (w *watchLimiter) activeCount() int64 {
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return int64(w.activeGlobal)
 }
 
 type rateLimitError struct {

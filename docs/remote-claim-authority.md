@@ -165,13 +165,15 @@ Configuration rules:
 | `authenticatedRate` | `rateLimits.authenticated` | Optional, positive (default `1200` requests/minute per installation; renewals use a dedicated bucket of the same limit so readers cannot starve heartbeats or operation renewals) |
 | `maxConcurrentWatches` | — | Optional, positive (default `256` active `/v1/watch` requests server-wide) |
 | `maxWatchesPerInstallation` | — | Optional, positive, `<= maxConcurrentWatches` when both are set (default `32` active `/v1/watch` requests per installation) |
+| `logFormat` | — | Optional: `text` (default) or `json`; overridden by `serve --log-format` |
+| `metricsListen` | — | Optional `HOST:PORT` for an opt-in Prometheus `GET /metrics` listener (disabled by default); overridden by `serve --metrics-listen` |
 
 `home` is also required. Do not combine a canonical field with its alias.
-Omitted optional limit fields take their defaults, so existing configurations
-remain valid. Excess rate-limited requests or concurrent `/v1/watch` requests
-fail with HTTP `429`, reason `rate-limited`, and an integer `Retry-After`
-header. Rate-limiter windows expire after one minute and cap retained entries
-in memory.
+Omitted optional limit, logging, and metrics fields take their defaults, so
+existing configurations remain valid. Excess rate-limited requests or concurrent
+`/v1/watch` requests fail with HTTP `429`, reason `rate-limited`, and an integer
+`Retry-After` header. Rate-limiter windows expire after one minute and cap
+retained entries in memory.
 `GET /.well-known/worklease` advertises `admittedPrefixes`, `maxTTLMicros`, and
 `maxHoldMicros`. Remote `worklease acquire` accepts `--max-hold` (1s–24h) and
 defaults to the server's advertised `maxHold` when omitted; `worklease run`
@@ -179,6 +181,30 @@ requests a covering `maxHold` for `--max-duration` and fails fast if it exceeds
 the server's `maxHold`.
 Cleartext HTTP requires `allowInsecureHTTP: true` or
 `serve --allow-insecure-http` and exposes credentials and claim data.
+
+### Logging and metrics
+
+`worklease serve` writes structured `log/slog` logs to stderr in `text`
+(default) or `json` format (`logFormat` in `server.yaml` or
+`--log-format text|json`). Request logs record the HTTP method, static route
+template, status code, duration, protocol version, non-secret `installationId`
+(when authenticated), and structured error `reason` (on failure). Invite
+secrets, installation bearer tokens, claim tokens, and request bodies are never
+logged.
+
+Operational metrics track request counts (by route and status), error counts
+(by reason), rate-limit rejections, claim acquires/contentions/releases/revocations,
+active claims, active `/v1/watch` connections, SQLite DB and WAL sizes in bytes,
+and seconds remaining until TLS leaf certificate expiry. Metrics are never
+exposed on unauthenticated `/healthz` or `/.well-known/worklease`:
+
+- **Authenticated admin JSON**: `POST /v1/admin/metrics` (under
+  `worklease-http/1`, `admin` role required) returns the structured metrics
+  snapshot.
+- **Opt-in Prometheus listener**: setting `metricsListen` (or
+  `serve --metrics-listen HOST:PORT`) binds a separate HTTP listener serving
+  `GET /metrics` in Prometheus text exposition format. Bind it only to loopback
+  or a private monitoring network.
 
 An optional asynchronous SQLite backup (for example, WAL replication to object
 storage) is a disaster-recovery backup, not failover, a coordinator, or a write

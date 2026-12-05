@@ -113,6 +113,34 @@ To bound SQLite growth without an external cron job, add optional `gcInterval`
 `server.yaml` before starting the container. Scheduled retention is disabled
 when `gcInterval` is omitted.
 
+## Logging and metrics
+
+Pass `--log-format json` (or set `logFormat: json` in `server.yaml`) to emit
+structured JSON logs to stderr for container log collectors. Logs record route
+templates, status codes, durations, protocol versions, non-secret installation
+IDs, and structured error reasons while omitting bearer, invite, and claim
+secrets.
+
+Unauthenticated `/healthz` remains `{"ok":true}` only. Collect operational
+metrics (request/contention/error/rate-limit counters, active claims, active
+watchers, SQLite DB/WAL bytes, and TLS certificate expiry remaining) via:
+
+- `POST /v1/admin/metrics` with an `admin`-role installation credential, or
+- an opt-in private Prometheus scrape listener with `--metrics-listen` (or
+  `metricsListen` in `server.yaml`), keeping the metrics port unpublished on
+  public interfaces:
+
+```sh
+docker run --detach --name worklease --restart unless-stopped \
+  --publish 7443:7443 \
+  --publish 127.0.0.1:9090:9090 \
+  --mount type=bind,src=/srv/worklease/home,dst=/var/lib/worklease/server \
+  --mount type=bind,src=/etc/worklease,dst=/run/worklease,readonly \
+  ghcr.io/brettinternet/worklease:v1.2.0 \
+  serve --server-config /run/worklease/server.yaml \
+  --log-format json --metrics-listen 0.0.0.0:9090
+```
+
 ## Backup and upgrade
 
 A restart or stop-before-start image upgrade reuses the mounted home unchanged.

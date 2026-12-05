@@ -43,7 +43,11 @@ func (s *Server) enroll(ctx context.Context, r *http.Request, b []byte) (any, er
 	if e != nil {
 		return nil, e
 	}
-	return s.service.Enroll(ctx, lease.EnrollRequest{AuthorityID: q.AuthorityID, ExpectedRestoreID: q.ExpectedRestoreID, RequestID: q.RequestID, RequestNotAfter: deadline, InstallationID: q.InstallationID, Invite: inv, Credential: cred, Label: q.Label})
+	res, err := s.service.Enroll(ctx, lease.EnrollRequest{AuthorityID: q.AuthorityID, ExpectedRestoreID: q.ExpectedRestoreID, RequestID: q.RequestID, RequestNotAfter: deadline, InstallationID: q.InstallationID, Invite: inv, Credential: cred, Label: q.Label})
+	if err == nil {
+		recordInstallationID(ctx, q.InstallationID)
+	}
+	return res, err
 }
 
 type acquireWire struct {
@@ -75,6 +79,7 @@ func (s *Server) acquire(ctx context.Context, r *http.Request, b []byte) (any, e
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, a.InstallationID) }()
 	return s.service.Acquire(ctx, lease.AcquireRequest{AuthorityID: q.AuthorityID, ClaimID: q.ClaimID, Token: token, Resources: q.Resources, AgentID: q.AgentID, SessionID: q.SessionID, WorkKey: q.WorkKey, TTL: micros(q.TTLMicros), MaxHold: micros(q.MaxHoldMicros), RequestNotAfter: deadline, CoordinationOnly: q.CoordinationOnly, Actor: &a})
 }
 
@@ -102,6 +107,7 @@ func (s *Server) status(ctx context.Context, r *http.Request, b []byte) (any, er
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, a.InstallationID) }()
 	out, e := s.service.Status(ctx, lease.Selector{AuthorityID: q.AuthorityID, ClaimID: q.ClaimID, Resources: q.Resources, Actor: &a})
 	if e != nil {
 		return nil, e
@@ -123,6 +129,7 @@ func (s *Server) list(ctx context.Context, r *http.Request, b []byte) (any, erro
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, a.InstallationID) }()
 	v, e := s.service.List(ctx, q.Resource, &a)
 	return map[string]any{"claims": v}, e
 }
@@ -162,6 +169,7 @@ func (s *Server) heartbeat(ctx context.Context, r *http.Request, b []byte) (any,
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.Heartbeat(ctx, c, lease.Renew{OperationID: q.OperationID, TTL: micros(q.TTLMicros), RequestNotAfter: d})
 }
 func (s *Server) checkpoint(ctx context.Context, r *http.Request, b []byte) (any, error) {
@@ -181,6 +189,7 @@ func (s *Server) checkpoint(ctx context.Context, r *http.Request, b []byte) (any
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.Checkpoint(ctx, c, lease.CheckpointRequest{OperationID: q.OperationID, TTL: micros(q.TTLMicros), Data: q.Data, RequestNotAfter: d})
 }
 func (s *Server) release(ctx context.Context, r *http.Request, b []byte) (any, error) {
@@ -199,6 +208,7 @@ func (s *Server) release(ctx context.Context, r *http.Request, b []byte) (any, e
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.Release(ctx, c, lease.ReleaseRequest{OperationID: q.OperationID, Reason: q.Reason, RequestNotAfter: d})
 }
 
@@ -228,6 +238,7 @@ func (s *Server) transfer(ctx context.Context, r *http.Request, b []byte) (any, 
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.Transfer(ctx, c, lease.TransferRequest{OperationID: q.OperationID, SuccessorClaimID: q.SuccessorClaimID, SuccessorToken: tok, ToAgent: q.ToAgent, ToSession: q.ToSession, ToWorkKey: q.ToWorkKey, TTL: micros(q.TTLMicros), RequestNotAfter: d})
 }
 func (s *Server) verify(ctx context.Context, r *http.Request, b []byte) (any, error) {
@@ -245,6 +256,7 @@ func (s *Server) verify(ctx context.Context, r *http.Request, b []byte) (any, er
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.Verify(ctx, c, q.ExpectedResources)
 }
 
@@ -275,6 +287,7 @@ func (s *Server) begin(ctx context.Context, r *http.Request, b []byte) (any, err
 	if encoded, marshalErr := json.Marshal(q.Request); marshalErr != nil || len(encoded) > 48<<10 {
 		return nil, reason.New(reason.ReasonRequestTooLarge, "operation request exceeds 48 KiB")
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.BeginOperation(ctx, c, lease.OperationIntent{OperationID: q.OperationID, Kind: q.Kind, Request: q.Request, RequestHash: q.RequestSHA256, TTL: micros(q.TTLMicros), RequestNotAfter: d})
 }
 
@@ -303,6 +316,7 @@ func (s *Server) operationRenew(ctx context.Context, r *http.Request, b []byte) 
 	if e != nil {
 		return nil, e
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.RemoteRenewOperation(ctx, c, lease.RemoteOperationRenewRequest{RenewalID: q.RenewalID, OperationID: q.OperationID, TTL: micros(q.TTLMicros), RequestNotAfter: d})
 }
 
@@ -332,6 +346,7 @@ func (s *Server) complete(ctx context.Context, r *http.Request, b []byte) (any, 
 	if encoded, marshalErr := json.Marshal(q.Receipt); marshalErr != nil || len(encoded) > 512<<10 {
 		return nil, reason.New(reason.ReasonRequestTooLarge, "completion receipt exceeds 512 KiB")
 	}
+	defer func() { recordInstallationID(ctx, c.Actor.InstallationID) }()
 	return s.service.CompleteOperation(ctx, c, q.OperationID, q.Receipt)
 }
 
@@ -441,6 +456,7 @@ func (s *Server) watch(ctx context.Context, r *http.Request, b []byte) (any, err
 	if e := s.store.Read(ctx, func(tx *store.Tx) error { return check(ctx, tx) }); e != nil {
 		return nil, e
 	}
+	recordInstallationID(ctx, a.InstallationID)
 	if q.TimeoutMicros < 0 || q.TimeoutMicros > 30_000_000 {
 		return nil, reason.Invalid("watch timeout must be between 0 and 30 seconds")
 	}
