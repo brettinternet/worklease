@@ -16,14 +16,18 @@ func TestReleaseWorkflowPublishesValidatedChangelogNotes(t *testing.T) {
 	for _, required := range []string{
 		`${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}`,
 		`--changelog-notes "$RUNNER_TEMP/release-notes.md"`,
+		`name: release-notes`,
 		`body_path: ${{ runner.temp }}/release-notes.md`,
 	} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("release workflow does not contain %q", required)
 		}
 	}
-	if strings.Count(text, "--changelog-notes") != 2 {
-		t.Fatal("release workflow must validate notes in go-assets and extract them again for publication")
+	if strings.Count(text, "--changelog-notes") != 1 {
+		t.Fatal("release workflow must validate notes once in go-assets and reuse the artifact for publication")
+	}
+	if strings.Count(text, "name: release-notes") != 2 {
+		t.Fatal("release workflow must upload validated release-notes in go-assets and download them in publish")
 	}
 	if strings.Contains(text, "generate_release_notes:") {
 		t.Fatal("release workflow still enables GitHub-generated release notes")

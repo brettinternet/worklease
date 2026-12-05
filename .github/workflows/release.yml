@@ -22,55 +22,113 @@ concurrency:
 
 jobs:
   go-assets:
-    name: Go archive (${{ matrix.platform }}-${{ matrix.asset_arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-            asset_arch: x64
-          - os: ubuntu-24.04-arm
-            platform: linux
-            asset_arch: arm64
-          - os: macos-15-intel
-            platform: macos
-            asset_arch: x64
-          - os: macos-15
-            platform: macos
-            asset_arch: arm64
-          - os: windows-latest
-            platform: windows
-            asset_arch: x64
-          - os: windows-11-arm
-            platform: windows
-            asset_arch: arm64
-    runs-on: ${{ matrix.os }}
+    name: Build Go archives
+    runs-on: ubuntu-latest
     defaults:
       run:
         shell: bash
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install mise
+      - name: Install Go
         uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:
           cache: true
-          # Windows needs only Go; other repository tools are Unix-only.
-          install_args: ${{ runner.os == 'Windows' && 'go' || '' }}
+          install_args: go
+      - name: Resolve Go toolchain
+        id: go
+        run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+      - name: Cache Go dependencies and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.version }}-release-${{ hashFiles('go.sum') }}
+          restore-keys: go-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.version }}-release-
       - name: Validate curated release notes
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
         run: |
           version=${RELEASE_TAG#v}
           go run ./cmd/worklease-release --version "$version" --changelog-notes "$RUNNER_TEMP/release-notes.md"
-      - name: Build CGO-disabled archive
+      - name: Build CGO-disabled archives
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
         run: |
           version=${RELEASE_TAG#v}
-          go run ./cmd/worklease-release --version "$version" --commit "$GITHUB_SHA" --current
+          go run ./cmd/worklease-release --version "$version" --commit "$GITHUB_SHA"
           go test ./internal/release -run TestCreateArchiveUsesStableInstallMembersAndVerifiedChecksums
+      - name: Smoke-test linux-x64 archive and cross-compile smoke binaries
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+        run: |
+          version=${RELEASE_TAG#v}
+          install="$RUNNER_TEMP/worklease-install"
+          mkdir -p "$install" "$RUNNER_TEMP/smoke"
+          tar -xzf "dist/release/worklease-v${version}-linux-x64.tar.gz" -C "$install"
+          go run ./cmd/worklease-smoke --binary "$install/bin/worklease" --version "$version"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o "$RUNNER_TEMP/smoke/worklease-smoke-linux-arm64" ./cmd/worklease-smoke
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o "$RUNNER_TEMP/smoke/worklease-smoke-macos-arm64" ./cmd/worklease-smoke
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/smoke/worklease-smoke-windows-x64.exe" ./cmd/worklease-smoke
+      - name: Validate rendered manual
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes groff-base
+          groff -mandoc -Tutf8 dist/release/worklease.1 >/dev/null
+      - name: Upload release archives and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            dist/release/worklease-*.tar.gz
+            dist/release/worklease-*.zip
+            dist/release/checksums.txt
+          if-no-files-found: error
+      - name: Upload validated release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+      - name: Upload cross-compiled smoke binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-binaries
+          path: ${{ runner.temp }}/smoke/worklease-smoke-*
+          if-no-files-found: error
+
+  smoke-archives:
+    name: Smoke archive (${{ matrix.platform }}-${{ matrix.asset_arch }})
+    needs: [go-assets]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            platform: linux
+            asset_arch: arm64
+          - os: macos-15
+            platform: macos
+            asset_arch: arm64
+          - os: windows-latest
+            platform: windows
+            asset_arch: x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+      - name: Download smoke binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke-binaries
+          path: ${{ runner.temp }}/smoke
       - name: Install and smoke-test archive
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
@@ -81,35 +139,22 @@ jobs:
           install="$RUNNER_TEMP/worklease-install"
           mkdir -p "$install"
           if [ "$PLATFORM" = windows ]; then
-            archive="dist/release/worklease-v${version}-${PLATFORM}-${ASSET_ARCH}.zip"
+            archive="$RUNNER_TEMP/release-assets/worklease-v${version}-${PLATFORM}-${ASSET_ARCH}.zip"
             ARCHIVE="$archive" DESTINATION="$install" \
               pwsh -NoProfile -Command 'Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:DESTINATION'
             binary="$install/bin/worklease.exe"
+            smoke="$RUNNER_TEMP/smoke/worklease-smoke-${PLATFORM}-${ASSET_ARCH}.exe"
           else
-            archive="dist/release/worklease-v${version}-${PLATFORM}-${ASSET_ARCH}.tar.gz"
+            archive="$RUNNER_TEMP/release-assets/worklease-v${version}-${PLATFORM}-${ASSET_ARCH}.tar.gz"
             tar -xzf "$archive" -C "$install"
             binary="$install/bin/worklease"
+            smoke="$RUNNER_TEMP/smoke/worklease-smoke-${PLATFORM}-${ASSET_ARCH}"
+            chmod +x "$smoke"
           fi
-          go run ./cmd/worklease-smoke --binary "$binary" --version "$version"
-      - name: Validate rendered manual
-        # The manual is target-independent; Windows runners lack groff and mandoc.
-        if: runner.os != 'Windows'
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install --yes groff-base
-            groff -mandoc -Tutf8 dist/release/worklease.1 >/dev/null
-          else
-            mandoc -Tlint dist/release/worklease.1
+          "$smoke" --binary "$binary" --version "$version"
+          if [ "$RUNNER_OS" = macOS ]; then
+            mandoc -Tlint "$install/share/man/man1/worklease.1"
           fi
-      - name: Upload Go archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-go-${{ matrix.platform }}-${{ matrix.asset_arch }}
-          path: |
-            dist/release/worklease-*.tar.gz
-            dist/release/worklease-*.zip
-          if-no-files-found: error
 
   container-images:
     name: Container validation (linux-${{ matrix.arch }})
@@ -131,7 +176,7 @@ jobs:
       - name: Download released Linux binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-go-linux-${{ matrix.asset_arch }}
+          name: release-assets
           path: ${{ runner.temp }}/release-archive
       - name: Install released Linux binary
         env:
@@ -162,9 +207,8 @@ jobs:
 
   existing-ci:
     name: Reuse exact-commit CI
-    # Archive/container validation gives a simultaneous main push time to appear
-    # in the API. Tags do not trigger CI; a tag-only commit uses the fallback.
-    needs: [go-assets, container-images]
+    # Runs in parallel with archive/container validation. Tags do not trigger
+    # CI; poll briefly for a simultaneous main push before falling back.
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
@@ -176,9 +220,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          run_id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" \
-            --limit 100 --json databaseId,event \
-            --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0].databaseId // empty')
+          run_id=""
+          attempts=1
+          if [ "${{ github.event_name }}" = "push" ]; then
+            attempts=6
+          fi
+          for attempt in $(seq 1 "$attempts"); do
+            run_id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" \
+              --limit 100 --json databaseId,event \
+              --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0].databaseId // empty')
+            if [ -n "$run_id" ] || [ "$attempt" -eq "$attempts" ]; then
+              break
+            fi
+            sleep 5
+          done
           echo "run-id=$run_id" >> "$GITHUB_OUTPUT"
           if [ -n "$run_id" ]; then
             gh run watch "$run_id" --exit-status
@@ -200,10 +255,14 @@ jobs:
   release-gate:
     name: Authorize tagged release
     if: >-
-      always() && needs.existing-ci.result == 'success' &&
+      always() &&
+      needs.go-assets.result == 'success' &&
+      needs.smoke-archives.result == 'success' &&
+      needs.container-images.result == 'success' &&
+      needs.existing-ci.result == 'success' &&
       ((needs.existing-ci.outputs.run-id != '' && needs.validation.result == 'skipped') ||
        (needs.existing-ci.outputs.run-id == '' && needs.validation.result == 'success'))
-    needs: [existing-ci, validation]
+    needs: [go-assets, smoke-archives, container-images, existing-ci, validation]
     runs-on: ubuntu-latest
     environment: ${{ github.event_name == 'push' && 'release' || '' }}
     steps:
@@ -221,27 +280,19 @@ jobs:
       actions: read
       contents: write
     steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install mise
-        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
-        with: { cache: true }
-      - name: Extract curated release notes
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          version=${RELEASE_TAG#v}
-          go run ./cmd/worklease-release --version "$version" --changelog-notes "$RUNNER_TEMP/release-notes.md"
       - name: Download all release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-go-*
+          name: release-assets
           path: dist/release
-          merge-multiple: true
-      - name: Generate complete checksums
+      - name: Download validated release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}
+      - name: Verify complete checksums
         run: |
           cd dist/release
-          sha256sum worklease-*.tar.gz worklease-*.zip > checksums.txt
           sha256sum --check checksums.txt
       - name: Publish immutable assets
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -269,7 +320,7 @@ jobs:
       - name: Download Linux release archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-go-linux-*
+          name: release-assets
           path: ${{ runner.temp }}/release-archives
       - name: Prepare released binaries
         env:
@@ -277,8 +328,8 @@ jobs:
         run: |
           version=${RELEASE_TAG#v}
           mkdir -p bin "$RUNNER_TEMP/released-amd64" "$RUNNER_TEMP/released-arm64"
-          tar -xzf "$RUNNER_TEMP/release-archives/release-go-linux-x64/worklease-v${version}-linux-x64.tar.gz" -C "$RUNNER_TEMP/released-amd64"
-          tar -xzf "$RUNNER_TEMP/release-archives/release-go-linux-arm64/worklease-v${version}-linux-arm64.tar.gz" -C "$RUNNER_TEMP/released-arm64"
+          tar -xzf "$RUNNER_TEMP/release-archives/worklease-v${version}-linux-x64.tar.gz" -C "$RUNNER_TEMP/released-amd64"
+          tar -xzf "$RUNNER_TEMP/release-archives/worklease-v${version}-linux-arm64.tar.gz" -C "$RUNNER_TEMP/released-arm64"
           cp "$RUNNER_TEMP/released-amd64/bin/worklease" bin/worklease-amd64
           cp "$RUNNER_TEMP/released-arm64/bin/worklease" bin/worklease-arm64
       - name: Set up Docker builder
@@ -313,10 +364,6 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x64
-          - os: ubuntu-24.04-arm
-            platform: linux-arm64
-          - os: macos-15-intel
-            platform: macos-x64
           - os: macos-15
             platform: macos-arm64
           - os: windows-latest

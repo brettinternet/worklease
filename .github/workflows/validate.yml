@@ -37,8 +37,9 @@ jobs:
         uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:
           cache: true
-          # Windows needs only Go; other repository tools are Unix-only.
-          install_args: ${{ runner.os == 'Windows' && 'go' || '' }}
+          # Only static and vuln need extra mise.toml tools; every other gate
+          # (including Windows and macOS test runners) needs only Go.
+          install_args: ${{ (matrix.gate == 'static' || matrix.gate == 'vuln') && '' || 'go' }}
       - name: Resolve Go toolchain
         id: go
         run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
