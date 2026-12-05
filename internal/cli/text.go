@@ -19,6 +19,12 @@ import (
 	"github.com/brettinternet/worklease/internal/resource"
 )
 
+const timestampFormat = "2006-01-02T15:04:05.000000Z07:00"
+
+func formatTimestamp(value time.Time) string {
+	return value.UTC().Format(timestampFormat)
+}
+
 // displayWidth counts terminal cells without depending on a layout package.
 // Opaque identifiers are shown in full in JSON and shortened only for people.
 func displayWidth(value string) int {
@@ -111,14 +117,14 @@ func writeStatusTextAt(w io.Writer, value lease.Status, full, color bool, now ti
 		lines := []string{"agentId: " + shortenOpaque(claim.AgentID, 40)}
 		if full {
 			lines = append(lines,
-				"expiresAt: "+claim.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
+				"expiresAt: "+formatTimestamp(claim.ExpiresAt),
 				"claimId: "+escapeTerminalCell(claim.ClaimID),
 				"resources: "+fullResources(claim.Resources),
 				"claimSessionId: "+escapeTerminalCell(output.RedactString(claim.SessionID)),
 				"workKey: "+escapeTerminalCell(output.RedactString(claim.WorkKey)),
 				fmt.Sprintf("revision: %d", claim.Revision),
-				"acquiredAt: "+claim.AcquiredAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
-				"heartbeatAt: "+claim.HeartbeatAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
+				"acquiredAt: "+formatTimestamp(claim.AcquiredAt),
+				"heartbeatAt: "+formatTimestamp(claim.HeartbeatAt),
 				"guarantee: "+escapeTerminalCell(claim.Guarantee),
 				"authorityId: "+escapeTerminalCell(claim.AuthorityID),
 				fmt.Sprintf("localReplaceAllowed: %t", claim.LocalReplaceAllowed),
@@ -137,7 +143,7 @@ func writeStatusTextAt(w io.Writer, value lease.Status, full, color bool, now ti
 		if full {
 			line := fmt.Sprintf("%s state=%s", resourceText(item.Resource), styledState(item.State, color))
 			if item.Claim != nil {
-				line += " claimId=" + escapeTerminalCell(item.Claim.ClaimID) + " expiresAt=" + item.Claim.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+				line += " claimId=" + escapeTerminalCell(item.Claim.ClaimID) + " expiresAt=" + formatTimestamp(item.Claim.ExpiresAt)
 			}
 			lines = append(lines, line)
 		} else {
@@ -241,7 +247,7 @@ func writeVerificationText(w io.Writer, claim *lease.ClaimView, unknown []string
 	lines := []string{
 		"resources: " + summarizeResources(claim.Resources),
 		fmt.Sprintf("revision: %d", claim.Revision),
-		"expiresAt: " + claim.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
+		"expiresAt: " + formatTimestamp(claim.ExpiresAt),
 	}
 	if len(unknown) > 0 {
 		lines = append(lines, "unknownOperations: "+textValue(output.Redact(unknown)))
@@ -296,16 +302,16 @@ func writeInspectionText(w io.Writer, operation ledger.Operation) error {
 		"claimId: " + shortenOpaque(operation.ClaimID, 32),
 		"kind: " + operation.Kind,
 		"state: " + operation.State,
-		"startedAt: " + operation.StartedAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
+		"startedAt: " + formatTimestamp(operation.StartedAt),
 	}
 	if operation.CompletedAt != nil {
-		lines = append(lines, "completedAt: "+operation.CompletedAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"))
+		lines = append(lines, "completedAt: "+formatTimestamp(*operation.CompletedAt))
 	}
 	if operation.RequestSHA256 != "" {
 		lines = append(lines, "requestSha256: "+operation.RequestSHA256)
 	}
 	if operation.RequestNotAfter != nil {
-		lines = append(lines, "requestNotAfter: "+operation.RequestNotAfter.UTC().Format("2006-01-02T15:04:05.000000Z07:00"))
+		lines = append(lines, "requestNotAfter: "+formatTimestamp(*operation.RequestNotAfter))
 	}
 	if operation.ExpectedRevision != 0 {
 		lines = append(lines, fmt.Sprintf("expectedRevision: %d", operation.ExpectedRevision))
@@ -333,8 +339,8 @@ func writeReconciliationText(w io.Writer, receipt lease.ReconciliationReceipt) e
 		"targetOperationId: " + shortenOpaque(receipt.TargetOperationID, 32),
 		"outcome: " + receipt.Outcome,
 		fmt.Sprintf("revision: %d", receipt.Revision),
-		"reconciledAt: " + receipt.ReconciledAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
-		"expiresAt: " + receipt.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00"),
+		"reconciledAt: " + formatTimestamp(receipt.ReconciledAt),
+		"expiresAt: " + formatTimestamp(receipt.ExpiresAt),
 	}
 	if receipt.Idempotent {
 		lines = append(lines, "replayed: true")
@@ -396,7 +402,7 @@ func textValue(value any) string {
 	case string:
 		return escapeTerminalCell(typed)
 	case time.Time:
-		return typed.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+		return formatTimestamp(typed)
 	case map[string]any, []any, []string:
 		return inlineJSON(typed)
 	default:
@@ -520,7 +526,7 @@ func writeListTextAt(w io.Writer, values []lease.ClaimView, full, color bool, no
 			if value.CallerWorkKey() != "" {
 				work = escapeTerminalCell(output.RedactString(value.CallerWorkKey()))
 			}
-			rows = append(rows, []string{state, strings.Join(resources, ","), work, output.RedactString(value.ClaimID), output.RedactString(value.AgentID), value.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00")})
+			rows = append(rows, []string{state, strings.Join(resources, ","), work, output.RedactString(value.ClaimID), output.RedactString(value.AgentID), formatTimestamp(value.ExpiresAt)})
 		} else {
 			label := strings.Join(resources, ",")
 			if work := value.CallerWorkKey(); work != "" {
@@ -670,12 +676,12 @@ func writeHistoryTextAt(w io.Writer, page ledger.HistoryPage, full, color bool, 
 			line = "claimId=" + escapeTerminalCell(epoch.ClaimID) +
 				" agentId=" + escapeTerminalCell(output.RedactString(epoch.AgentID)) +
 				" status=" + styledState(escapeTerminalCell(epoch.Status), color) +
-				" acquiredAt=" + epoch.AcquiredAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00") +
+				" acquiredAt=" + formatTimestamp(epoch.AcquiredAt) +
 				" claimSessionId=" + escapeTerminalCell(output.RedactString(epoch.SessionID)) +
 				" workKey=" + escapeTerminalCell(output.RedactString(epoch.WorkKey)) +
 				" resources=" + fullResources(epoch.Resources)
 			if epoch.EndedAt != nil {
-				line += " endedAt=" + epoch.EndedAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+				line += " endedAt=" + formatTimestamp(*epoch.EndedAt)
 			}
 			if epoch.EndReason != "" {
 				line += " endReason=" + escapeTerminalCell(output.RedactString(epoch.EndReason))
@@ -697,9 +703,9 @@ func writeHistoryTextAt(w io.Writer, page ledger.HistoryPage, full, color bool, 
 		lines = append(lines, line)
 		if full {
 			for _, operation := range epoch.Operations {
-				op := "  operation: operationId=" + escapeTerminalCell(operation.OperationID) + " kind=" + styledState(escapeTerminalCell(operation.Kind), color) + " state=" + styledState(escapeTerminalCell(operation.State), color) + " startedAt=" + operation.StartedAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+				op := "  operation: operationId=" + escapeTerminalCell(operation.OperationID) + " kind=" + styledState(escapeTerminalCell(operation.Kind), color) + " state=" + styledState(escapeTerminalCell(operation.State), color) + " startedAt=" + formatTimestamp(operation.StartedAt)
 				if operation.CompletedAt != nil {
-					op += " completedAt=" + operation.CompletedAt.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+					op += " completedAt=" + formatTimestamp(*operation.CompletedAt)
 				}
 				if operation.RequestSHA256 != "" {
 					op += " requestSha256=" + escapeTerminalCell(operation.RequestSHA256)
@@ -751,7 +757,7 @@ func writeEventsTextAt(w io.Writer, page ledger.EventsPage, full, color bool, no
 		when := relativeTime(event.At, now)
 		line := styledState(escapeTerminalCell(event.Kind), color)
 		if full {
-			when = event.At.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+			when = formatTimestamp(event.At)
 			line = "sequence=" + escapeTerminalCell(event.Sequence) + " kind=" + line
 		}
 		// Authority-wide events such as gc-applied have no resource or claim;

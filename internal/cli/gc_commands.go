@@ -73,7 +73,7 @@ func writeGCText(w io.Writer, result gc.Result, color bool) error {
 	if result.DryRun {
 		fields["mode"] = "preview"
 	}
-	cutoff := result.Cutoff.UTC().Format("2006-01-02T15:04:05.000000Z07:00")
+	cutoff := formatTimestamp(result.Cutoff)
 	fields["cutoff"] = cutoff
 	fields["eligible"] = summaryCountText(result.Eligible)
 	fields["protected"] = summaryCountText(result.Protected)
