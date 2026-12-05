@@ -159,9 +159,17 @@ Configuration rules:
 | `admittedPrefixes` | `prefixes` | Required |
 | `maxTTL` | — | 1s–1h |
 | `maxHold` | — | 1s–24h |
-| `healthRate`, `metadataRate`, `enrollmentRate` | nested `rateLimits` | Positive |
+| `healthRate`, `metadataRate`, `enrollmentRate` | nested `rateLimits` | Positive (per-source requests/minute) |
+| `authenticatedRate` | `rateLimits.authenticated` | Optional, positive (default `1200` requests/minute per installation; renewals use a dedicated bucket of the same limit so readers cannot starve heartbeats or operation renewals) |
+| `maxConcurrentWatches` | — | Optional, positive (default `256` active `/v1/watch` requests server-wide) |
+| `maxWatchesPerInstallation` | — | Optional, positive, `<= maxConcurrentWatches` when both are set (default `32` active `/v1/watch` requests per installation) |
 
 `home` is also required. Do not combine a canonical field with its alias.
+Omitted optional limit fields take their defaults, so existing configurations
+remain valid. Excess rate-limited requests or concurrent `/v1/watch` requests
+fail with HTTP `429`, reason `rate-limited`, and an integer `Retry-After`
+header. Rate-limiter windows expire after one minute and cap retained entries
+in memory.
 Cleartext HTTP requires `allowInsecureHTTP: true` or
 `serve --allow-insecure-http` and exposes credentials and claim data.
 

@@ -24,30 +24,42 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const ProtocolVersion = "worklease-http/1"
-const maxRequestBody = 1 << 20
-const maxResponseBody = 4 << 20
+const (
+	ProtocolVersion              = "worklease-http/1"
+	maxRequestBody               = 1 << 20
+	maxResponseBody              = 4 << 20
+	defaultMaxLimiterEntries     = 4096
+	defaultAuthenticatedRate     = 1200
+	defaultMaxConcurrentWatches  = 256
+	defaultMaxWatchesPerInstall  = 32
+	limiterWindow                = time.Minute
+	limiterSaturatedSweepSpacing = time.Second
+)
 
 type Config struct {
-	Home               string   `yaml:"home"`
-	Listen             string   `yaml:"listen"`
-	AdvertisedEndpoint string   `yaml:"advertisedEndpoint"`
-	TLSCert            string   `yaml:"tlsCert"`
-	TLSKey             string   `yaml:"tlsKey"`
-	Prefixes           []string `yaml:"admittedPrefixes"`
-	MaxTTL             string   `yaml:"maxTTL"`
-	MaxTTLMicros       int64    `yaml:"maxTTLMicros"`
-	MaxHold            string   `yaml:"maxHold"`
-	MaxHoldMicros      int64    `yaml:"maxHoldMicros"`
-	ShutdownTimeout    string   `yaml:"shutdownTimeout"`
-	HealthRate         int      `yaml:"healthRate"`
-	MetadataRate       int      `yaml:"metadataRate"`
-	EnrollmentRate     int      `yaml:"enrollmentRate"`
-	AllowInsecureHTTP  bool     `yaml:"allowInsecureHTTP"`
-	RateLimits         struct {
-		Health     int `yaml:"health"`
-		Metadata   int `yaml:"metadata"`
-		Enrollment int `yaml:"enrollment"`
+	Home                      string   `yaml:"home"`
+	Listen                    string   `yaml:"listen"`
+	AdvertisedEndpoint        string   `yaml:"advertisedEndpoint"`
+	TLSCert                   string   `yaml:"tlsCert"`
+	TLSKey                    string   `yaml:"tlsKey"`
+	Prefixes                  []string `yaml:"admittedPrefixes"`
+	MaxTTL                    string   `yaml:"maxTTL"`
+	MaxTTLMicros              int64    `yaml:"maxTTLMicros"`
+	MaxHold                   string   `yaml:"maxHold"`
+	MaxHoldMicros             int64    `yaml:"maxHoldMicros"`
+	ShutdownTimeout           string   `yaml:"shutdownTimeout"`
+	HealthRate                int      `yaml:"healthRate"`
+	MetadataRate              int      `yaml:"metadataRate"`
+	EnrollmentRate            int      `yaml:"enrollmentRate"`
+	AuthenticatedRate         int      `yaml:"authenticatedRate"`
+	MaxConcurrentWatches      int      `yaml:"maxConcurrentWatches"`
+	MaxWatchesPerInstallation int      `yaml:"maxWatchesPerInstallation"`
+	AllowInsecureHTTP         bool     `yaml:"allowInsecureHTTP"`
+	RateLimits                struct {
+		Health        int `yaml:"health"`
+		Metadata      int `yaml:"metadata"`
+		Enrollment    int `yaml:"enrollment"`
+		Authenticated int `yaml:"authenticated"`
 	} `yaml:"rateLimits"`
 }
 
@@ -74,7 +86,15 @@ func LoadConfig(path string) (Config, error) {
 	if root.Kind != yaml.MappingNode {
 		return Config{}, reason.New(reason.ReasonConfigInvalid, "server configuration must be an object")
 	}
-	known := map[string]bool{"home": true, "listen": true, "listenAddress": true, "advertisedEndpoint": true, "tlsCert": true, "tlsKey": true, "tlsCertFile": true, "tlsKeyFile": true, "admittedPrefixes": true, "prefixes": true, "maxTTL": true, "maxTTLMicros": true, "maxHold": true, "maxHoldMicros": true, "shutdownTimeout": true, "healthRate": true, "metadataRate": true, "enrollmentRate": true, "allowInsecureHTTP": true, "rateLimits": true}
+	known := map[string]bool{
+		"home": true, "listen": true, "listenAddress": true, "advertisedEndpoint": true,
+		"tlsCert": true, "tlsKey": true, "tlsCertFile": true, "tlsKeyFile": true,
+		"admittedPrefixes": true, "prefixes": true, "maxTTL": true, "maxTTLMicros": true,
+		"maxHold": true, "maxHoldMicros": true, "shutdownTimeout": true,
+		"healthRate": true, "metadataRate": true, "enrollmentRate": true,
+		"authenticatedRate": true, "maxConcurrentWatches": true, "maxWatchesPerInstallation": true,
+		"allowInsecureHTTP": true, "rateLimits": true,
+	}
 	seen := map[string]bool{}
 	for i := 0; i < len(root.Content); i += 2 {
 		name := root.Content[i].Value
@@ -121,17 +141,29 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, reason.New(reason.ReasonConfigInvalid, "rateLimits must be an object")
 		}
 		for name := range limits {
-			if name != "health" && name != "metadata" && name != "enrollment" {
+			if name != "health" && name != "metadata" && name != "enrollment" && name != "authenticated" {
 				return Config{}, reason.New(reason.ReasonConfigInvalid, "unknown rateLimits field")
 			}
 		}
-		for _, pair := range [][2]string{{"healthRate", "health"}, {"metadataRate", "metadata"}, {"enrollmentRate", "enrollment"}} {
+		for _, pair := range [][2]string{{"healthRate", "health"}, {"metadataRate", "metadata"}, {"enrollmentRate", "enrollment"}, {"authenticatedRate", "authenticated"}} {
 			if _, direct := raw[pair[0]]; direct {
 				if _, nested := limits[pair[1]]; nested {
 					return Config{}, reason.New(reason.ReasonConfigInvalid, "conflicting rate limit fields")
 				}
 			}
 		}
+		if _, nested := limits["authenticated"]; nested && cfg.RateLimits.Authenticated <= 0 {
+			return Config{}, reason.New(reason.ReasonConfigInvalid, "rateLimits.authenticated must be positive")
+		}
+	}
+	if _, present := raw["authenticatedRate"]; present && cfg.AuthenticatedRate <= 0 {
+		return Config{}, reason.New(reason.ReasonConfigInvalid, "authenticatedRate must be positive")
+	}
+	if _, present := raw["maxConcurrentWatches"]; present && cfg.MaxConcurrentWatches <= 0 {
+		return Config{}, reason.New(reason.ReasonConfigInvalid, "maxConcurrentWatches must be positive")
+	}
+	if _, present := raw["maxWatchesPerInstallation"]; present && cfg.MaxWatchesPerInstallation <= 0 {
+		return Config{}, reason.New(reason.ReasonConfigInvalid, "maxWatchesPerInstallation must be positive")
 	}
 	if cfg.HealthRate == 0 {
 		cfg.HealthRate = cfg.RateLimits.Health
@@ -141,6 +173,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.EnrollmentRate == 0 {
 		cfg.EnrollmentRate = cfg.RateLimits.Enrollment
+	}
+	if cfg.AuthenticatedRate == 0 {
+		cfg.AuthenticatedRate = cfg.RateLimits.Authenticated
 	}
 	if len(cfg.Prefixes) == 0 {
 		if v, ok := raw["prefixes"].([]any); ok {
@@ -229,6 +264,18 @@ func validateConfig(c Config, allowInsecureHTTP bool) error {
 	if c.HealthRate <= 0 || c.MetadataRate <= 0 || c.EnrollmentRate <= 0 {
 		return reason.New(reason.ReasonConfigInvalid, "health, metadata, and enrollment rate limits must be positive")
 	}
+	if c.AuthenticatedRate < 0 {
+		return reason.New(reason.ReasonConfigInvalid, "authenticatedRate must be positive")
+	}
+	if c.MaxConcurrentWatches < 0 {
+		return reason.New(reason.ReasonConfigInvalid, "maxConcurrentWatches must be positive")
+	}
+	if c.MaxWatchesPerInstallation < 0 {
+		return reason.New(reason.ReasonConfigInvalid, "maxWatchesPerInstallation must be positive")
+	}
+	if c.MaxConcurrentWatches > 0 && c.MaxWatchesPerInstallation > c.MaxConcurrentWatches {
+		return reason.New(reason.ReasonConfigInvalid, "maxWatchesPerInstallation must not exceed maxConcurrentWatches")
+	}
 	if !allowInsecureHTTP && (c.TLSCert == "" || c.TLSKey == "") {
 		return reason.New(reason.ReasonConfigInvalid, "TLS certificate and key are required")
 	}
@@ -243,7 +290,7 @@ func validateConfig(c Config, allowInsecureHTTP bool) error {
 	return nil
 }
 
-type RateConfig struct{ Health, Metadata, Enrollment int }
+type RateConfig struct{ Health, Metadata, Enrollment, Authenticated int }
 type Server struct {
 	cfg      Config
 	service  *lease.Service
@@ -253,6 +300,7 @@ type Server struct {
 	http     *http.Server
 	cancel   context.CancelFunc
 	rates    *limiter
+	watches  *watchLimiter
 	logger   *log.Logger
 	shutdown time.Duration
 }
@@ -291,7 +339,28 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	s := &Server{cfg: cfg, service: svc, store: st, lock: lock, changes: changes, rates: &limiter{limits: RateConfig{cfg.HealthRate, cfg.MetadataRate, cfg.EnrollmentRate}}, logger: logger, shutdown: shutdown}
+	authRate := cfg.AuthenticatedRate
+	if authRate == 0 {
+		authRate = defaultAuthenticatedRate
+	}
+	s := &Server{
+		cfg:     cfg,
+		service: svc,
+		store:   st,
+		lock:    lock,
+		changes: changes,
+		rates: &limiter{
+			limits: RateConfig{
+				Health:        cfg.HealthRate,
+				Metadata:      cfg.MetadataRate,
+				Enrollment:    cfg.EnrollmentRate,
+				Authenticated: authRate,
+			},
+		},
+		watches:  newWatchLimiter(cfg.MaxConcurrentWatches, cfg.MaxWatchesPerInstallation),
+		logger:   logger,
+		shutdown: shutdown,
+	}
 	s.http = &http.Server{Addr: cfg.Listen, Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	return s, nil
 }
@@ -376,13 +445,23 @@ func (s *Server) Close() error {
 }
 
 type limiter struct {
-	mu      sync.Mutex
-	limits  RateConfig
-	windows map[string]window
+	mu         sync.Mutex
+	limits     RateConfig
+	windows    map[string]window
+	maxEntries int
+	lastSweep  time.Time
+	now        func() time.Time
 }
 type window struct {
 	at time.Time
 	n  int
+}
+
+func (l *limiter) currentTime() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
 }
 
 func (l *limiter) allow(bucket, source string) (bool, int) {
@@ -399,20 +478,124 @@ func (l *limiter) allow(bucket, source string) (bool, int) {
 		limit = l.limits.Metadata
 	case "enroll":
 		limit = l.limits.Enrollment
+	case "authenticated", "renewal":
+		limit = l.limits.Authenticated
 	}
 	if limit <= 0 {
 		return true, 0
 	}
+	maxEntries := l.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxLimiterEntries
+	}
+	now := l.currentTime()
+	if len(l.windows) > 0 && (now.Sub(l.lastSweep) >= limiterWindow || (len(l.windows) >= maxEntries && now.Sub(l.lastSweep) >= limiterSaturatedSweepSpacing)) {
+		for k, v := range l.windows {
+			if now.Sub(v.at) >= limiterWindow {
+				delete(l.windows, k)
+			}
+		}
+		l.lastSweep = now
+	}
 	key := bucket + "\x00" + source
-	now := time.Now()
-	w := l.windows[key]
-	if now.Sub(w.at) >= time.Minute {
+	w, exists := l.windows[key]
+	if !exists && len(l.windows) >= maxEntries {
+		key = bucket + "\x00*"
+		w, exists = l.windows[key]
+		if !exists {
+			l.evictOldest()
+		}
+	}
+	if !exists || now.Sub(w.at) >= limiterWindow {
 		w = window{at: now}
 	}
 	if w.n >= limit {
-		return false, int((time.Minute - now.Sub(w.at) + time.Second - 1) / time.Second)
+		retry := int((limiterWindow - now.Sub(w.at) + time.Second - 1) / time.Second)
+		if retry < 1 {
+			retry = 1
+		}
+		return false, retry
 	}
 	w.n++
 	l.windows[key] = w
 	return true, 0
 }
+
+func (l *limiter) evictOldest() {
+	var oldestKey string
+	var oldestAt time.Time
+	first := true
+	for k, v := range l.windows {
+		if first || v.at.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = v.at
+			first = false
+		}
+	}
+	if !first {
+		delete(l.windows, oldestKey)
+	}
+}
+
+type watchLimiter struct {
+	mu              sync.Mutex
+	maxGlobal       int
+	maxPerInstall   int
+	activeGlobal    int
+	activeByInstall map[string]int
+}
+
+func newWatchLimiter(maxGlobal, maxPerInstall int) *watchLimiter {
+	if maxGlobal <= 0 {
+		maxGlobal = defaultMaxConcurrentWatches
+	}
+	if maxPerInstall <= 0 {
+		maxPerInstall = defaultMaxWatchesPerInstall
+	}
+	return &watchLimiter{
+		maxGlobal:       maxGlobal,
+		maxPerInstall:   maxPerInstall,
+		activeByInstall: map[string]int{},
+	}
+}
+
+func (w *watchLimiter) acquire(installationID string) (bool, string) {
+	if w == nil {
+		return true, ""
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeGlobal >= w.maxGlobal {
+		return false, "global concurrent watch limit exceeded"
+	}
+	if w.activeByInstall[installationID] >= w.maxPerInstall {
+		return false, "per-installation concurrent watch limit exceeded"
+	}
+	w.activeGlobal++
+	w.activeByInstall[installationID]++
+	return true, ""
+}
+
+func (w *watchLimiter) release(installationID string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.activeGlobal > 0 {
+		w.activeGlobal--
+	}
+	if n := w.activeByInstall[installationID]; n <= 1 {
+		delete(w.activeByInstall, installationID)
+	} else {
+		w.activeByInstall[installationID] = n - 1
+	}
+}
+
+type rateLimitError struct {
+	err        error
+	retryAfter int
+}
+
+func (e *rateLimitError) Error() string { return e.err.Error() }
+func (e *rateLimitError) Unwrap() error { return e.err }

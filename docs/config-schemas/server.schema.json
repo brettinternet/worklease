@@ -24,13 +24,17 @@
     "healthRate": {"type": "integer", "minimum": 1},
     "metadataRate": {"type": "integer", "minimum": 1},
     "enrollmentRate": {"type": "integer", "minimum": 1},
+    "authenticatedRate": {"type": "integer", "minimum": 1},
+    "maxConcurrentWatches": {"type": "integer", "minimum": 1},
+    "maxWatchesPerInstallation": {"type": "integer", "minimum": 1},
     "allowInsecureHTTP": {"type": "boolean"},
     "rateLimits": {
       "type": "object",
       "properties": {
         "health": {"type": "integer", "minimum": 1},
         "metadata": {"type": "integer", "minimum": 1},
-        "enrollment": {"type": "integer", "minimum": 1}
+        "enrollment": {"type": "integer", "minimum": 1},
+        "authenticated": {"type": "integer", "minimum": 1}
       },
       "additionalProperties": false
     }

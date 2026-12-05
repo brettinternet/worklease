@@ -118,13 +118,17 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, reason.Invalid("content type must be application/json; charset=utf-8"))
 		return
 	}
-	bucket := ""
 	if r.URL.Path == "/v1/enroll" {
-		bucket = "enroll"
-	}
-	if bucket != "" {
-		ok, retry := s.rates.allow(bucket, source(r))
-		if !ok {
+		if ok, retry := s.rates.allow("enroll", source(r)); !ok {
+			s.rate(w, retry)
+			return
+		}
+	} else if token, tokenErr := auth(r, "Authorization"); tokenErr == nil {
+		bucket := "authenticated"
+		if r.URL.Path == "/v1/claims/heartbeat" || r.URL.Path == "/v1/operations/renew" {
+			bucket = "renewal"
+		}
+		if ok, retry := s.rates.allow(bucket, lease.HashSecret(token)); !ok {
 			s.rate(w, retry)
 			return
 		}
@@ -195,6 +199,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		var rateErr *rateLimitError
+		if errors.As(err, &rateErr) {
+			retry := rateErr.retryAfter
+			if retry < 1 {
+				retry = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+		}
 		s.failStatus(w, err, statusOf(err))
 		return
 	}
@@ -263,6 +275,9 @@ func (s *Server) version(r *http.Request) bool {
 	return r.Header.Get("Worklease-Protocol-Version") == ProtocolVersion
 }
 func (s *Server) rate(w http.ResponseWriter, retry int) {
+	if retry < 1 {
+		retry = 1
+	}
 	w.Header().Set("Retry-After", strconv.Itoa(retry))
 	s.failStatus(w, reason.New(reason.ReasonRateLimited, "rate limit exceeded"), 429)
 }

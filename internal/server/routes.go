@@ -7,6 +7,7 @@ import (
 	"github.com/brettinternet/worklease/internal/ledger"
 	"github.com/brettinternet/worklease/internal/reason"
 	"github.com/brettinternet/worklease/internal/remoteadmin"
+	"github.com/brettinternet/worklease/internal/store"
 	"github.com/brettinternet/worklease/internal/watch"
 	"net/http"
 	"time"
@@ -436,12 +437,17 @@ func (s *Server) watch(ctx context.Context, r *http.Request, b []byte) (any, err
 	if e != nil {
 		return nil, e
 	}
-	if e := s.service.AuthorizeRemote(ctx, a, "read"); e != nil {
+	check := s.service.RemoteActorTransactionCheck(&a, "read")
+	if e := s.store.Read(ctx, func(tx *store.Tx) error { return check(ctx, tx) }); e != nil {
 		return nil, e
 	}
 	if q.TimeoutMicros < 0 || q.TimeoutMicros > 30_000_000 {
 		return nil, reason.Invalid("watch timeout must be between 0 and 30 seconds")
 	}
+	if ok, msg := s.watches.acquire(a.InstallationID); !ok {
+		return nil, &rateLimitError{err: reason.New(reason.ReasonRateLimited, msg), retryAfter: 1}
+	}
+	defer s.watches.release(a.InstallationID)
 	return watch.Wait(ctx, s.store, watch.Request{
 		Cursor:       q.Cursor,
 		Resources:    q.Resources,

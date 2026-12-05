@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -335,7 +337,311 @@ func TestHostedLockIsHeldForServerLifetime(t *testing.T) {
 	_ = lock.Close()
 }
 
+func TestLimiterEvictsExpiredEntriesAndCapsMapSize(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC)
+	l := &limiter{
+		limits:     RateConfig{Health: 2},
+		maxEntries: 8,
+		now:        func() time.Time { return now },
+	}
+	rejected := 0
+	for i := 0; i < 100; i++ {
+		ok, retry := l.allow("health", fmt.Sprintf("192.0.2.%d", i))
+		if len(l.windows) > 8 {
+			t.Fatalf("limiter map grew to %d entries, want <= 8", len(l.windows))
+		}
+		if !ok {
+			if retry < 1 {
+				t.Fatalf("retry-after = %d, want >= 1", retry)
+			}
+			rejected++
+		}
+	}
+	if rejected == 0 {
+		t.Fatal("saturated fallback bucket did not rate-limit overflow sources")
+	}
+
+	now = now.Add(limiterWindow + time.Second)
+	if ok, _ := l.allow("health", "198.51.100.1"); !ok {
+		t.Fatal("request after window expiry was rate limited")
+	}
+	if got := len(l.windows); got != 1 {
+		t.Fatalf("limiter retained %d expired entries after sweep, want 1", got)
+	}
+}
+
+func TestLoadConfigOptionalLimitsAndValidation(t *testing.T) {
+	t.Parallel()
+	base := "home: /authority\nlisten: 127.0.0.1:8443\nallowInsecureHTTP: true\nadmittedPrefixes:\n  - \"coordination:\"\nmaxTTL: 1m\nmaxHold: 1h\nhealthRate: 10\nmetadataRate: 10\nenrollmentRate: 10\n"
+
+	writeCfg := func(extra string) string {
+		path := filepath.Join(t.TempDir(), "server.yaml")
+		if err := os.WriteFile(path, []byte(base+extra), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	cfg, err := LoadConfig(writeCfg("authenticatedRate: 500\nmaxConcurrentWatches: 64\nmaxWatchesPerInstallation: 8\n"))
+	if err != nil {
+		t.Fatalf("valid optional limits rejected: %v", err)
+	}
+	if cfg.AuthenticatedRate != 500 || cfg.MaxConcurrentWatches != 64 || cfg.MaxWatchesPerInstallation != 8 {
+		t.Fatalf("loaded limits = %+v", cfg)
+	}
+
+	nestedPath := filepath.Join(t.TempDir(), "nested.yaml")
+	nested := "home: /authority\nlisten: 127.0.0.1:8443\nallowInsecureHTTP: true\nadmittedPrefixes:\n  - \"coordination:\"\nmaxTTL: 1m\nmaxHold: 1h\nrateLimits:\n  health: 10\n  metadata: 10\n  enrollment: 10\n  authenticated: 250\n"
+	if err := os.WriteFile(nestedPath, []byte(nested), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nestedCfg, err := LoadConfig(nestedPath)
+	if err != nil {
+		t.Fatalf("nested rateLimits.authenticated rejected: %v", err)
+	}
+	if nestedCfg.AuthenticatedRate != 250 {
+		t.Fatalf("nested authenticatedRate = %d, want 250", nestedCfg.AuthenticatedRate)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		extra string
+	}{
+		{name: "zero authenticatedRate", extra: "authenticatedRate: 0\n"},
+		{name: "negative authenticatedRate", extra: "authenticatedRate: -5\n"},
+		{name: "zero maxConcurrentWatches", extra: "maxConcurrentWatches: 0\n"},
+		{name: "zero maxWatchesPerInstallation", extra: "maxWatchesPerInstallation: 0\n"},
+		{name: "per-install exceeds global", extra: "maxConcurrentWatches: 4\nmaxWatchesPerInstallation: 5\n"},
+		{name: "conflicting authenticatedRate", extra: "authenticatedRate: 100\nrateLimits:\n  authenticated: 200\n"},
+	} {
+		if _, err := LoadConfig(writeCfg(tc.extra)); err == nil {
+			t.Fatalf("%s unexpectedly accepted", tc.name)
+		}
+	}
+}
+
+func TestWatchEnforcesGlobalAndPerInstallationCapsAndReleasesSlots(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig()
+	cfg.MaxConcurrentWatches = 3
+	cfg.MaxWatchesPerInstallation = 2
+	srv, invite := newHostedTestServerWithConfig(t, cfg)
+
+	ctx := srv.service.ResponseContext()
+	deadline := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	common := map[string]any{"protocolVersion": ProtocolVersion, "authorityId": ctx.AuthorityID, "expectedRestoreId": ctx.RestoreID}
+
+	installACred := strings.Repeat("b", 64)
+	installAID := strings.Repeat("1", 32)
+	enrollA := cloneMap(common)
+	enrollA["requestId"], enrollA["requestNotAfter"], enrollA["installationId"], enrollA["label"] = strings.Repeat("2", 32), deadline, installAID, "install-a"
+	if resp := request(t, srv, http.MethodPost, "/v1/enroll", enrollA, map[string]string{"Authorization": "Invite " + invite, "Worklease-New-Installation-Authorization": "Bearer " + installACred}); resp.Code != http.StatusOK {
+		t.Fatalf("enroll A = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	adminActor := lease.RemoteActor{AuthorityID: ctx.AuthorityID, ExpectedRestoreID: ctx.RestoreID, Credential: installACred}
+	inviteB := strings.Repeat("c", 64)
+	inviteBID := strings.Repeat("3", 32)
+	if _, err := srv.service.IssueInvite(context.Background(), adminActor, lease.IssueInviteRequest{OperationID: inviteBID, RequestNotAfter: time.Now().UTC().Add(time.Hour), InviteID: inviteBID, Role: "read", Label: "install-b", InviteSha256: lease.HashSecret(inviteB)}); err != nil {
+		t.Fatalf("issue invite B: %v", err)
+	}
+	installBCred := strings.Repeat("d", 64)
+	installBID := strings.Repeat("4", 32)
+	enrollB := cloneMap(common)
+	enrollB["requestId"], enrollB["requestNotAfter"], enrollB["installationId"], enrollB["label"] = installBID, deadline, installBID, "install-b"
+	if resp := request(t, srv, http.MethodPost, "/v1/enroll", enrollB, map[string]string{"Authorization": "Invite " + inviteB, "Worklease-New-Installation-Authorization": "Bearer " + installBCred}); resp.Code != http.StatusOK {
+		t.Fatalf("enroll B = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	watchBody := cloneMap(common)
+	watchBody["resources"], watchBody["until"], watchBody["timeoutMicros"] = []string{"coordination:test"}, "change", int64(30*time.Second/time.Microsecond)
+	encodedWatch, _ := json.Marshal(watchBody)
+
+	startWatch := func(cred string) (context.CancelFunc, *httptest.ResponseRecorder, <-chan struct{}) {
+		wctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/v1/watch", bytes.NewReader(encodedWatch)).WithContext(wctx)
+		req.Header.Set("Worklease-Protocol-Version", ProtocolVersion)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.Header.Set("Authorization", "Bearer "+cred)
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			srv.Handler().ServeHTTP(rec, req)
+			close(done)
+		}()
+		return cancel, rec, done
+	}
+
+	waitActive := func(wantGlobal int) {
+		t.Helper()
+		limit := time.Now().Add(2 * time.Second)
+		for time.Now().Before(limit) {
+			srv.watches.mu.Lock()
+			got := srv.watches.activeGlobal
+			srv.watches.mu.Unlock()
+			if got == wantGlobal {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		srv.watches.mu.Lock()
+		got := srv.watches.activeGlobal
+		srv.watches.mu.Unlock()
+		t.Fatalf("activeGlobal = %d, want %d", got, wantGlobal)
+	}
+
+	cancelA1, _, doneA1 := startWatch(installACred)
+	defer cancelA1()
+	cancelA2, _, doneA2 := startWatch(installACred)
+	defer cancelA2()
+	waitActive(2)
+
+	// 3rd watch from installation A hits per-installation cap (2).
+	excessPerInstall := request(t, srv, http.MethodPost, "/v1/watch", watchBody, map[string]string{"Authorization": "Bearer " + installACred})
+	if excessPerInstall.Code != http.StatusTooManyRequests || !strings.Contains(excessPerInstall.Body.String(), reason.ReasonRateLimited) {
+		t.Fatalf("excess per-install watch = %d: %s", excessPerInstall.Code, excessPerInstall.Body.String())
+	}
+	if retry, err := strconv.Atoi(excessPerInstall.Header().Get("Retry-After")); err != nil || retry < 1 {
+		t.Fatalf("excess per-install Retry-After = %q (%v)", excessPerInstall.Header().Get("Retry-After"), err)
+	}
+
+	// 1st watch from installation B succeeds (global active = 3).
+	cancelB1, _, doneB1 := startWatch(installBCred)
+	defer cancelB1()
+	waitActive(3)
+
+	// 2nd watch from installation B hits global cap (3).
+	excessGlobal := request(t, srv, http.MethodPost, "/v1/watch", watchBody, map[string]string{"Authorization": "Bearer " + installBCred})
+	if excessGlobal.Code != http.StatusTooManyRequests || !strings.Contains(excessGlobal.Body.String(), reason.ReasonRateLimited) {
+		t.Fatalf("excess global watch = %d: %s", excessGlobal.Code, excessGlobal.Body.String())
+	}
+	if retry, err := strconv.Atoi(excessGlobal.Header().Get("Retry-After")); err != nil || retry < 1 {
+		t.Fatalf("excess global Retry-After = %q (%v)", excessGlobal.Header().Get("Retry-After"), err)
+	}
+
+	// Cancelling one of A's watches releases its slot promptly.
+	cancelA1()
+	select {
+	case <-doneA1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled watch A1 did not exit")
+	}
+	waitActive(2)
+
+	// A can now open a replacement watch that completes immediately (resource is free).
+	quickWatch := cloneMap(watchBody)
+	quickWatch["until"] = "free"
+	reused := request(t, srv, http.MethodPost, "/v1/watch", quickWatch, map[string]string{"Authorization": "Bearer " + installACred})
+	if reused.Code != http.StatusOK {
+		t.Fatalf("watch after slot release = %d: %s", reused.Code, reused.Body.String())
+	}
+
+	cancelA2()
+	cancelB1()
+	for _, done := range []<-chan struct{}{doneA2, doneB1} {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancelled watch did not exit")
+		}
+	}
+	waitActive(0)
+	srv.watches.mu.Lock()
+	remainingInstalls := len(srv.watches.activeByInstall)
+	srv.watches.mu.Unlock()
+	if remainingInstalls != 0 {
+		t.Fatalf("activeByInstall retained %d entries after all watches closed", remainingInstalls)
+	}
+}
+
+func TestAuthenticatedRateLimitAndRenewalHeadroom(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig()
+	cfg.AuthenticatedRate = 2
+	srv, invite := newHostedTestServerWithConfig(t, cfg)
+
+	ctx := srv.service.ResponseContext()
+	deadline := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	common := map[string]any{"protocolVersion": ProtocolVersion, "authorityId": ctx.AuthorityID, "expectedRestoreId": ctx.RestoreID}
+
+	installACred := strings.Repeat("b", 64)
+	installAID := strings.Repeat("1", 32)
+	enrollA := cloneMap(common)
+	enrollA["requestId"], enrollA["requestNotAfter"], enrollA["installationId"], enrollA["label"] = strings.Repeat("2", 32), deadline, installAID, "install-a"
+	if resp := request(t, srv, http.MethodPost, "/v1/enroll", enrollA, map[string]string{"Authorization": "Invite " + invite, "Worklease-New-Installation-Authorization": "Bearer " + installACred}); resp.Code != http.StatusOK {
+		t.Fatalf("enroll A = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	adminActor := lease.RemoteActor{AuthorityID: ctx.AuthorityID, ExpectedRestoreID: ctx.RestoreID, Credential: installACred}
+	inviteB := strings.Repeat("e", 64)
+	inviteBID := strings.Repeat("5", 32)
+	if _, err := srv.service.IssueInvite(context.Background(), adminActor, lease.IssueInviteRequest{OperationID: inviteBID, RequestNotAfter: time.Now().UTC().Add(time.Hour), InviteID: inviteBID, Role: "read", Label: "install-b", InviteSha256: lease.HashSecret(inviteB)}); err != nil {
+		t.Fatalf("issue invite B: %v", err)
+	}
+	installBCred := strings.Repeat("f", 64)
+	installBID := strings.Repeat("6", 32)
+	enrollB := cloneMap(common)
+	enrollB["requestId"], enrollB["requestNotAfter"], enrollB["installationId"], enrollB["label"] = installBID, deadline, installBID, "install-b"
+	if resp := request(t, srv, http.MethodPost, "/v1/enroll", enrollB, map[string]string{"Authorization": "Invite " + inviteB, "Worklease-New-Installation-Authorization": "Bearer " + installBCred}); resp.Code != http.StatusOK {
+		t.Fatalf("enroll B = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	// 1st authenticated request for A: acquire claim.
+	claimToken := strings.Repeat("c", 64)
+	claimID := strings.Repeat("3", 32)
+	acquire := cloneMap(common)
+	acquire["claimId"], acquire["resources"] = claimID, []string{"coordination:test"}
+	acquire["agentId"], acquire["sessionId"], acquire["workKey"] = "agent", "session", "work"
+	acquire["ttlMicros"], acquire["maxHoldMicros"], acquire["requestNotAfter"] = int64(time.Minute/time.Microsecond), int64(time.Hour/time.Microsecond), deadline
+	acquired := request(t, srv, http.MethodPost, "/v1/claims/acquire", acquire, map[string]string{"Authorization": "Bearer " + installACred, "Worklease-New-Claim-Authorization": "Bearer " + claimToken})
+	if acquired.Code != http.StatusOK {
+		t.Fatalf("acquire = %d: %s", acquired.Code, acquired.Body.String())
+	}
+	var grant struct {
+		Result struct {
+			Revision int64 `json:"revision"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(acquired.Body.Bytes(), &grant); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2nd authenticated request for A: list.
+	if resp := request(t, srv, http.MethodPost, "/v1/claims/list", common, map[string]string{"Authorization": "Bearer " + installACred}); resp.Code != http.StatusOK {
+		t.Fatalf("list = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	// 3rd authenticated request for A is rate-limited.
+	limited := request(t, srv, http.MethodPost, "/v1/claims/list", common, map[string]string{"Authorization": "Bearer " + installACred})
+	if limited.Code != http.StatusTooManyRequests || !strings.Contains(limited.Body.String(), reason.ReasonRateLimited) {
+		t.Fatalf("3rd authenticated request = %d: %s", limited.Code, limited.Body.String())
+	}
+	if retry, err := strconv.Atoi(limited.Header().Get("Retry-After")); err != nil || retry < 1 {
+		t.Fatalf("authenticated rate limit Retry-After = %q (%v)", limited.Header().Get("Retry-After"), err)
+	}
+
+	// Heartbeat uses dedicated renewal headroom and still succeeds while A's general bucket is exhausted.
+	heartbeat := cloneMap(common)
+	heartbeat["claimId"], heartbeat["revision"] = claimID, grant.Result.Revision
+	heartbeat["operationId"], heartbeat["ttlMicros"], heartbeat["requestNotAfter"] = strings.Repeat("4", 32), int64(time.Minute/time.Microsecond), deadline
+	if resp := request(t, srv, http.MethodPost, "/v1/claims/heartbeat", heartbeat, map[string]string{"Authorization": "Bearer " + installACred, "Worklease-Claim-Authorization": "Bearer " + claimToken}); resp.Code != http.StatusOK {
+		t.Fatalf("heartbeat while general bucket exhausted = %d: %s", resp.Code, resp.Body.String())
+	}
+
+	// Installation B has its own independent bucket and is unaffected.
+	if resp := request(t, srv, http.MethodPost, "/v1/claims/list", common, map[string]string{"Authorization": "Bearer " + installBCred}); resp.Code != http.StatusOK {
+		t.Fatalf("install B list = %d: %s", resp.Code, resp.Body.String())
+	}
+}
+
 func newHostedTestServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	return newHostedTestServerWithConfig(t, testConfig())
+}
+
+func newHostedTestServerWithConfig(t *testing.T, cfg Config) (*Server, string) {
 	t.Helper()
 	home := t.TempDir()
 	if err := store.MarkHosted(home); err != nil {
@@ -359,7 +665,6 @@ func newHostedTestServer(t *testing.T) (*Server, string) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cfg := testConfig()
 	cfg.Home = home
 	srv, err := New(context.Background(), cfg, true, nil)
 	if err != nil {
