@@ -38,22 +38,10 @@ func ResolveResourceInput(cmd *urfave.Command) (ResourceInput, error) {
 		return ResourceInput{}, reason.New(reason.ReasonResourceInputConflict, "resource input modes are exclusive")
 	}
 	coordination := cmd.Bool("coordination-only")
-	keys := make([]resource.Key, 0, len(direct))
 	if len(direct) > 0 {
-		seen := map[string]bool{}
-		for _, raw := range direct {
-			key, err := resource.Direct(raw, coordination)
-			if err != nil {
-				return ResourceInput{}, err
-			}
-			if seen[key.Resource] {
-				return ResourceInput{}, reason.New(reason.ReasonInvalidResource, "duplicate resource input")
-			}
-			seen[key.Resource] = true
-			keys = append(keys, key)
-		}
-		if len(keys) > 32 {
-			return ResourceInput{}, reason.New(reason.ReasonInvalidResource, "at most 32 resources may be acquired")
+		keys, err := resolveDirectResources(direct, coordination)
+		if err != nil {
+			return ResourceInput{}, err
 		}
 		return ResourceInput{Keys: keys}, nil
 	}
@@ -73,4 +61,24 @@ func ResolveResourceInput(cmd *urfave.Command) (ResourceInput, error) {
 		return ResourceInput{}, err
 	}
 	return ResourceInput{Keys: []resource.Key{key}}, nil
+}
+
+func resolveDirectResources(direct []string, coordination bool) ([]resource.Key, error) {
+	keys := make([]resource.Key, 0, len(direct))
+	seen := map[string]bool{}
+	for _, raw := range direct {
+		key, err := resource.Direct(raw, coordination)
+		if err != nil {
+			return nil, err
+		}
+		if seen[key.Resource] {
+			return nil, reason.New(reason.ReasonInvalidResource, "duplicate resource input")
+		}
+		seen[key.Resource] = true
+		keys = append(keys, key)
+	}
+	if len(keys) > 32 {
+		return nil, reason.New(reason.ReasonInvalidResource, "at most 32 resources may be acquired")
+	}
+	return keys, nil
 }

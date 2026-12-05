@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,9 @@ import (
 // runFields is the public projection of a record with its derived health.
 func runFields(record runs.Record, now time.Time) map[string]any {
 	fields := map[string]any{}
-	_ = remarshal(record, &fields)
+	if data, err := json.Marshal(record); err == nil {
+		_ = json.Unmarshal(data, &fields)
+	}
 	fields["health"] = record.Health(now, runs.Alive)
 	if path, err := runStore().LogPath(record.ID); err == nil {
 		fields["logPath"] = path

@@ -235,6 +235,9 @@ func (s *Service) Enroll(ctx context.Context, req EnrollRequest) (EnrollResult, 
 		err := tx.QueryRowContext(ctx, `SELECT invite_id,role,label,restore_id,state,expires_at,bootstrap,coalesce(issued_by_installation_id,'') FROM invites WHERE invite_hash=?`, inviteHash).Scan(&inviteID, &role, &inviteLabel, &restoreID, &state, &expiry, &bootstrap, &issuer)
 		if err != nil {
 			if strings.Contains(strings.ToLower(err.Error()), "no rows") {
+				if replayErr, ok := prunedEnrollmentReplay(ctx, tx, req, inviteHash, credential); ok {
+					return replayErr
+				}
 				return reason.New(reason.ReasonInviteInvalid, "invite is invalid")
 			}
 			return storage(err)
@@ -249,6 +252,9 @@ func (s *Service) Enroll(ctx context.Context, req EnrollRequest) (EnrollResult, 
 			return storage(err)
 		}
 		if !redemptionFound && state != "active" {
+			if replayErr, ok := prunedEnrollmentReplay(ctx, tx, req, inviteHash, credential); ok {
+				return replayErr
+			}
 			return reason.New(reason.ReasonInviteUsed, "invite has already been redeemed")
 		}
 		if redemptionFound {
@@ -346,6 +352,30 @@ func (s *Service) Enroll(ctx context.Context, req EnrollRequest) (EnrollResult, 
 		return storage(err)
 	})
 	return out, err
+}
+
+// prunedEnrollmentReplay preserves replay-expired uncertainty after GC prunes
+// expired invites and invite_redemptions while the enrolled installation row
+// still records the original enrollment request identity.
+func prunedEnrollmentReplay(ctx context.Context, tx *store.Tx, req EnrollRequest, inviteHash, credential string) (error, bool) {
+	if !validID(req.InstallationID) || validateCredential(credential) != nil {
+		return nil, false
+	}
+	var recordedRequestID, recordedHash, storedCredential string
+	var revokedAt sql.NullInt64
+	err := tx.QueryRowContext(ctx, `SELECT request_id,request_hash,credential_hash,revoked_at FROM installations WHERE installation_id=?`, req.InstallationID).Scan(&recordedRequestID, &recordedHash, &storedCredential, &revokedAt)
+	if err != nil {
+		return nil, false
+	}
+	credentialHash := hashSecret(credential)
+	expectedHash := requestHash(map[string]any{"protocolVersion": "worklease-http/1", "kind": "enroll", "authorityId": req.AuthorityID, "expectedRestoreId": req.ExpectedRestoreID, "requestId": req.RequestID, "installationId": req.InstallationID, "inviteSha256": inviteHash, "credentialSha256": credentialHash, "label": strings.TrimSpace(req.Label), "requestNotAfter": req.RequestNotAfter.UnixMicro()})
+	if recordedRequestID != req.RequestID || subtle.ConstantTimeCompare([]byte(storedCredential), []byte(credentialHash)) != 1 || recordedHash != expectedHash {
+		return nil, false
+	}
+	if revokedAt.Valid {
+		return reason.New(reason.ReasonInstallationRevoked, "installation is revoked"), true
+	}
+	return reason.New(reason.ReasonReplayExpired, "enrollment replay has expired"), true
 }
 
 // InstallationView is the redacted administrative installation projection.

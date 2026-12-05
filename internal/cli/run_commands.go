@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/brettinternet/worklease/internal/config"
 	"github.com/brettinternet/worklease/internal/handle"
+	"github.com/brettinternet/worklease/internal/lease"
 	"github.com/brettinternet/worklease/internal/output"
 	"github.com/brettinternet/worklease/internal/privfs"
 	"github.com/brettinternet/worklease/internal/procgroup"
@@ -118,12 +118,6 @@ func detachRun(s *boundary, cmd *urfave.Command, dir string) error {
 	return writeRunResult(s, cmd, "run", record)
 }
 
-type acquirePinKey struct{}
-type acquirePin struct {
-	authorityID string
-	profile     *config.Profile
-}
-
 type runSupervisor struct {
 	s          *boundary
 	cmd        *urfave.Command
@@ -135,10 +129,23 @@ type runSupervisor struct {
 	record runs.Record
 
 	// Claim lifecycle, used only when the run holds resources.
-	global     []string
-	handlePath string
-	ttl        time.Duration
-	renewed    time.Time
+	selection   config.ProfileSelection
+	authorityID string
+	handlePath  string
+	ttl         time.Duration
+	renewed     time.Time
+}
+
+func (sv *runSupervisor) openAuthority(ctx context.Context, write bool) (*authorityContext, error) {
+	backend, err := authorityForSelection(ctx, sv.cmd, write, sv.selection)
+	if err != nil {
+		return nil, err
+	}
+	if sv.authorityID != "" && backend.AuthorityID() != sv.authorityID {
+		backend.Close()
+		return nil, reason.New(reason.ReasonAuthorityMismatch, "authority identity changed")
+	}
+	return backend, nil
 }
 
 func (sv *runSupervisor) update(change func(*runs.Record)) error {
@@ -267,26 +274,33 @@ func (sv *runSupervisor) run(ctx context.Context, id, dir string, argv, resource
 // acquire claims the resources for this run's own session and returns the
 // worker environment that selects that claim.
 func (sv *runSupervisor) acquire(ctx context.Context, id, dir string, resources []string) ([]string, error) {
-	backend, err := authorityFor(ctx, sv.cmd, true)
+	keys, err := resolveDirectResources(resources, true)
 	if err != nil {
 		return nil, err
 	}
-	authorityID, profile, home, cfg, remote := backend.AuthorityID(), backend.Profile, backend.Config.Home, backend.Config, backend.Remote
-	backend.Close()
+	resolved := make([]string, 0, len(keys))
+	for _, key := range keys {
+		resolved = append(resolved, key.Resource)
+	}
+	selection, err := profileSelection(sv.cmd)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := authorityForSelection(ctx, sv.cmd, true, selection)
+	if err != nil {
+		return nil, err
+	}
+	defer backend.Close()
+	authorityID, home, cfg := backend.AuthorityID(), backend.Config.Home, backend.Config
 	if expected := sv.cmd.String("expect-authority"); expected != "" && expected != authorityID {
 		return nil, reason.New(reason.ReasonAuthorityMismatch, "selected authority differs from the expected authority")
 	}
-	sv.ttl = sv.cmd.Duration("ttl")
-	if sv.ttl == 0 {
-		sv.ttl = cfg.TTL
+	sv.ttl, err = parseTTLFlag(sv.cmd, cfg.TTL)
+	if err != nil {
+		return nil, err
 	}
-	if sv.ttl < time.Second || sv.ttl > time.Hour {
-		return nil, reason.Invalid("ttl must be between 1s and 1h")
-	}
-	sv.global = []string{"worklease", "--json", "--home", home, "--profile", backend.ProfileName}
-	if sv.cmd.IsSet("config") {
-		sv.global = append(sv.global, "--config", sv.cmd.String("config"))
-	}
+	sv.selection = selection
+	sv.authorityID = authorityID
 	session := "run-" + id
 	root, err := handle.ContextRoot(dir, nil)
 	if err != nil {
@@ -295,32 +309,43 @@ func (sv *runSupervisor) acquire(ctx context.Context, id, dir string, resources 
 	// Name the handle explicitly so an inherited WORKLEASE_HANDLE cannot
 	// redirect the run's claim away from the path the worker receives.
 	sv.handlePath = handle.ContextualPath(home, root, session, authorityID)
-	args := []string{"acquire", "--session", session, "--handle", sv.handlePath, "--ttl", sv.ttl.String(), "--coordination-only", "--work-key", "run " + id}
-	if remote {
+	opts := acquireOptions{
+		Resources:           resolved,
+		SessionID:           session,
+		WorkKey:             "run " + id,
+		HandlePath:          sv.handlePath,
+		TTL:                 sv.ttl,
+		CoordinationOnly:    true,
+		LocalReplaceAllowed: keys[0].LocalReplaceAllowed,
+	}
+	if backend.Remote {
 		if maxDuration := sv.cmd.Duration("max-duration"); maxDuration > 0 {
 			if maxDuration > 24*time.Hour {
 				return nil, reason.Invalid("max-duration exceeds remote authority maximum hold of 24h")
 			}
-			args = append(args, "--max-hold", max(maxDuration, time.Second).String())
+			opts.MaxHold = max(maxDuration, time.Second)
+			opts.MaxHoldSet = true
 		}
 	}
-	for _, key := range resources {
-		args = append(args, "--resource", key)
-	}
-	pinned := context.WithValue(ctx, acquirePinKey{}, acquirePin{authorityID: authorityID, profile: profile})
 	started := time.Now()
-	grant, err := sv.lifecycle(pinned, args...)
+	grant, err := acquireHandleClaim(ctx, backend, opts)
 	if wait := sv.cmd.Duration("wait"); wait > 0 && reason.As(err) != nil && reason.As(err).Reason == reason.ReasonAlreadyClaimed {
-		grant, err = sv.waitFor(pinned, args, wait-time.Since(started))
+		grant, err = sv.waitFor(ctx, backend, opts, wait-time.Since(started))
 	}
 	if err != nil {
 		return nil, err
 	}
-	var claim runs.Claim
-	if err := remarshal(grant, &claim); err != nil || claim.ClaimID == "" || claim.AuthorityID != authorityID {
+	if grant.ClaimID == "" || grant.AuthorityID != authorityID {
 		return nil, reason.New(reason.ReasonUnknownOutcome, "acquire receipt could not be decoded; inspect the run's handle before retrying").With("commitState", "unknown")
 	}
-	claim.State = runs.ClaimHeld
+	claim := runs.Claim{
+		AuthorityID: grant.AuthorityID,
+		ClaimID:     grant.ClaimID,
+		SessionID:   grant.SessionID,
+		Resources:   grant.Resources,
+		ExpiresAt:   grant.ExpiresAt,
+		State:       runs.ClaimHeld,
+	}
 	sv.renewed = time.Now()
 	if err := sv.update(func(r *runs.Record) { r.Claim = &claim }); err != nil {
 		return nil, err
@@ -330,9 +355,9 @@ func (sv *runSupervisor) acquire(ctx context.Context, id, dir string, resources 
 
 // waitFor retries a contended acquire for up to wait. The run shows as
 // waiting, a detached launcher returns, and runs stop cancels the wait.
-func (sv *runSupervisor) waitFor(ctx context.Context, args []string, wait time.Duration) (map[string]any, error) {
+func (sv *runSupervisor) waitFor(ctx context.Context, backend *authorityContext, opts acquireOptions, wait time.Duration) (lease.Grant, error) {
 	if err := sv.update(func(r *runs.Record) { r.State = runs.StateWaiting }); err != nil {
-		return nil, reason.New(reason.ReasonStorageFailure, "run record cannot be updated: "+err.Error())
+		return lease.Grant{}, reason.New(reason.ReasonStorageFailure, "run record cannot be updated: "+err.Error())
 	}
 	sv.report()
 	ctx, cancel := context.WithCancel(ctx)
@@ -360,25 +385,12 @@ func (sv *runSupervisor) waitFor(ctx context.Context, args []string, wait time.D
 	}()
 	defer watcher.Wait()
 	defer cancel()
-	grant, err := sv.lifecycle(ctx, append(args, "--wait", max(wait, time.Millisecond).String())...)
+	opts.Wait = max(wait, time.Millisecond)
+	grant, err := acquireHandleClaim(ctx, backend, opts)
 	if err != nil && ctx.Err() != nil && reason.DefinitiveNoCommit(err) {
 		err = reason.New(reason.ReasonCancelled, "run stopped while waiting for its resources")
 	}
 	return grant, err
-}
-
-// lifecycle runs one ordinary lifecycle command in-process so the supervisor
-// shares the CLI's handle, replay, and recovery behavior.
-func (sv *runSupervisor) lifecycle(ctx context.Context, args ...string) (map[string]any, error) {
-	var out bytes.Buffer
-	err := Run(ctx, append(append([]string(nil), sv.global...), args...), "", "", "", &out, &out)
-	var fields map[string]any
-	_ = json.Unmarshal(out.Bytes(), &fields)
-	var rendered *handledError
-	if errors.As(err, &rendered) {
-		err = rendered.cause // rendered only into the discarded buffer
-	}
-	return fields, err
 }
 
 // supervise waits for the worker while renewing the claim. It returns the
@@ -430,7 +442,12 @@ func (sv *runSupervisor) renew(ctx context.Context) string {
 	if sv.releasedByWorker() {
 		return ""
 	}
-	fields, err := sv.lifecycle(ctx, "heartbeat", "--handle", sv.handlePath, "--ttl", sv.ttl.String())
+	backend, err := sv.openAuthority(ctx, true)
+	var receipt lease.Receipt
+	if err == nil {
+		defer backend.Close()
+		receipt, err = heartbeatClaim(ctx, backend, sv.handlePath, sv.ttl)
+	}
 	if err != nil {
 		classified := reason.As(err)
 		if reason.OwnershipRenewalFailure(err) && (classified == nil || classified.Reason != reason.ReasonStaleRevision) {
@@ -442,17 +459,22 @@ func (sv *runSupervisor) renew(ctx context.Context) string {
 		return ""
 	}
 	sv.renewed = time.Now()
-	var receipt struct {
-		Receipt struct {
-			Result struct {
-				ExpiresAt time.Time `json:"expiresAt"`
-			} `json:"result"`
-		} `json:"receipt"`
-	}
-	if remarshal(fields, &receipt) == nil && !receipt.Receipt.Result.ExpiresAt.IsZero() {
-		_ = sv.update(func(r *runs.Record) { r.Claim.ExpiresAt = receipt.Receipt.Result.ExpiresAt })
+	if expiresAt := receiptExpiresAt(receipt); !expiresAt.IsZero() {
+		_ = sv.update(func(r *runs.Record) { r.Claim.ExpiresAt = expiresAt })
 	}
 	return ""
+}
+
+func receiptExpiresAt(r lease.Receipt) time.Time {
+	switch v := r.Result["expiresAt"].(type) {
+	case time.Time:
+		return v
+	case string:
+		t, _ := time.Parse(time.RFC3339Nano, v)
+		return t
+	default:
+		return time.Time{}
+	}
 }
 
 // stopChild terminates the worker's process group and waits for it.
@@ -556,17 +578,23 @@ func (sv *runSupervisor) endClaim(ctx context.Context, releaseReason string) {
 	// authority must not hang the supervisor.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runCleanupTimeout)
 	defer cancel()
+	backend, err := sv.openAuthority(ctx, true)
+	if err != nil {
+		_ = sv.update(func(r *runs.Record) { r.Claim.State, r.Claim.Detail = runs.ClaimKept, "verify failed: "+err.Error() })
+		return
+	}
+	defer backend.Close()
 	keep := ""
-	if fields, err := sv.lifecycle(ctx, "verify", "--handle", sv.handlePath); err != nil {
+	if v, err := verifyClaim(ctx, backend, sv.handlePath, nil); err != nil {
 		keep = "verify failed: " + err.Error()
-	} else if unknown, _ := fields["unknownOperations"].([]any); len(unknown) > 0 {
-		keep = fmt.Sprintf("%d unresolved guarded operation(s); inspect with worklease op inspect", len(unknown))
+	} else if len(v.UnknownOperations) > 0 {
+		keep = fmt.Sprintf("%d unresolved guarded operation(s); inspect with worklease op inspect", len(v.UnknownOperations))
 	}
 	if keep != "" {
 		_ = sv.update(func(r *runs.Record) { r.Claim.State, r.Claim.Detail = runs.ClaimKept, keep })
 		return
 	}
-	if _, err := sv.lifecycle(ctx, "release", "--handle", sv.handlePath, "--reason", releaseReason); err != nil {
+	if _, err := releaseClaim(ctx, backend, sv.handlePath, releaseReason); err != nil {
 		_ = sv.update(func(r *runs.Record) {
 			r.Claim.State, r.Claim.Detail = runs.ClaimKept, "release failed; the claim expires at its TTL: "+err.Error()
 		})
@@ -663,12 +691,4 @@ func withoutEnv(env []string, names ...string) []string {
 		}
 	}
 	return out
-}
-
-func remarshal(value any, target any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, target)
 }
