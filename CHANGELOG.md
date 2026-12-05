@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 1.15.0 - 2026-12-05
+
+### Added
+
+- Support zero-downtime pinned TLS certificate rotation with `nextCertificateSha256` in profiles and `worklease profile trust NAME (--next-certificate-sha256 | --promote-next | --clear-next)`; `worklease doctor` now warns when a pinned leaf certificate expires within 30 days.
+- Add structured logging (`logFormat: text|json` / `--log-format`) and an opt-in Prometheus `/metrics` listener (`metricsListen` / `--metrics-listen`) to `worklease serve`.
+- Add `worklease runs prune` to preview and remove finished run records and logs without touching live runs.
+- Add optional scheduled retention (`gcInterval`, `gcRetentionDays`) to `worklease serve` and prune expired invites, invite redemptions, and admin operation replays during GC.
+
+### Changed
+
+- Graduate single-node remote authority (`worklease serve`, remote profiles, and hosted operations) to stable.
+- Make hosted `/v1/watch` event-driven on in-process commits and lazy expiry timers instead of 250ms SQLite polling.
+- Bound hosted server rate-limiter memory, enforce global and per-installation `/v1/watch` concurrency limits (`maxConcurrentWatches`, `maxWatchesPerInstallation`), and enforce per-installation authenticated rate limits (`authenticatedRate` / `rateLimits.authenticated`) with a dedicated renewal bucket.
+- Optimize GC event deletion and epoch queries to avoid per-epoch N+1 lookups.
+
+### Fixed
+
+- Enforce bounded default per-request timeouts in remote `HTTPClient` (preserving `unknown-outcome` / `commitState: unknown`), pool `HTTPClient` instances per profile in `mcp.Server` with idle connection cleanup on teardown, retry transient errors with backoff in MCP renewal loops, and preserve `PendingRequest.ExpectedRestoreID` fallback.
+- Fix remote CLI and `worklease run` `maxHold` handling.
+
 ## 1.14.0 - 2026-11-17
 
 ### Added
