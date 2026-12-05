@@ -129,22 +129,52 @@ func (s *Service) Collect(ctx context.Context, req Request) (Result, error) {
 		for _, epoch := range post.deleteEpochs {
 			addSummary(collected, "epochs", epoch.recorded)
 		}
-		for _, ev := range post.deleteEvents {
-			if _, e = tx.ExecContext(ctx, `DELETE FROM events WHERE seq=?`, ev.seq); e != nil {
-				return storage(e)
-			}
-			addSummary(collected, "events", ev.at)
-		}
 		if len(post.deleteEvents) > 0 {
 			lastRemoved := post.deleteEvents[len(post.deleteEvents)-1].seq
+			if _, e = tx.ExecContext(ctx, `DELETE FROM events WHERE seq <= ?`, lastRemoved); e != nil {
+				return storage(e)
+			}
+			for _, ev := range post.deleteEvents {
+				addSummary(collected, "events", ev.at)
+			}
 			if _, e = tx.ExecContext(ctx, `UPDATE meta SET value=? WHERE key='pruned_through_seq' AND CAST(value AS INTEGER) < ?`, strconv.FormatInt(lastRemoved, 10), lastRemoved); e != nil {
 				return storage(e)
 			}
 			result.PrunedThrough = strconv.FormatInt(lastRemoved, 10)
 		}
+		// Delete invite_redemptions before invites to respect ON DELETE RESTRICT.
+		if len(post.deleteInviteRedemptions) > 0 {
+			if _, e = tx.ExecContext(ctx, `DELETE FROM invite_redemptions WHERE replay_until < ?`, cutoff.UnixMicro()); e != nil {
+				return storage(e)
+			}
+			for _, at := range post.deleteInviteRedemptions {
+				addSummary(collected, "inviteRedemptions", at)
+			}
+		}
+		if len(post.deleteAdminReplays) > 0 {
+			if _, e = tx.ExecContext(ctx, `DELETE FROM admin_operation_replays WHERE request_not_after < ?`, cutoff.UnixMicro()); e != nil {
+				return storage(e)
+			}
+			for _, at := range post.deleteAdminReplays {
+				addSummary(collected, "adminOperationReplays", at)
+			}
+		}
+		if len(post.deleteInvites) > 0 {
+			if _, e = tx.ExecContext(ctx, `DELETE FROM invites
+				WHERE request_not_after <= ?
+				  AND ((state = 'used' AND used_at < ?) OR (state = 'revoked' AND revoked_at < ?) OR (state = 'active' AND expires_at < ?))
+				  AND NOT EXISTS (SELECT 1 FROM invite_redemptions r WHERE r.invite_id = invites.invite_id)`,
+				authorityNow, cutoff.UnixMicro(), cutoff.UnixMicro(), cutoff.UnixMicro()); e != nil {
+				return storage(e)
+			}
+			for _, at := range post.deleteInvites {
+				addSummary(collected, "invites", at)
+			}
+		}
 		// This marker is deliberately appended after all deletions. It is never
 		// eligible in the same run and makes the write visible in the feed.
-		if _, e = tx.AppendEvent(store.Event{At: time.UnixMicro(authorityNow).UTC(), Kind: "gc-applied", Detail: map[string]any{"count": len(post.deleteEpochs) + len(post.deleteEvents)}}); e != nil {
+		totalDeleted := len(post.deleteEpochs) + len(post.deleteEvents) + len(post.deleteInviteRedemptions) + len(post.deleteAdminReplays) + len(post.deleteInvites)
+		if _, e = tx.AppendEvent(store.Event{At: time.UnixMicro(authorityNow).UTC(), Kind: "gc-applied", Detail: map[string]any{"count": totalDeleted}}); e != nil {
 			return storage(e)
 		}
 		last, pruned, e := readWatermarks(tx)
@@ -200,38 +230,34 @@ type epoch struct {
 }
 type event struct{ seq, at int64 }
 type inventory struct {
-	eligible, protected map[string]Summary
-	retire              []claim
-	deleteEpochs        []epoch
-	deleteEvents        []event
-	eventSummary        Summary
-	pruned, last        string
+	eligible, protected     map[string]Summary
+	retire                  []claim
+	deleteEpochs            []epoch
+	deleteEvents            []event
+	deleteInvites           []int64
+	deleteInviteRedemptions []int64
+	deleteAdminReplays      []int64
+	eventSummary            Summary
+	pruned, last            string
 }
 
 func inspect(tx *store.Tx, cutoff, now int64) (inventory, error) {
+	ctx := context.Background()
 	out := inventory{eligible: map[string]Summary{}, protected: map[string]Summary{}}
-	rows, err := tx.QueryContext(context.Background(), `SELECT claim_id,agent_id,expires_at,revision,coalesce(checkpoint,'') FROM claims WHERE expires_at < ? ORDER BY expires_at,claim_id`, cutoff)
+	rows, err := tx.QueryContext(ctx, `SELECT c.claim_id,c.agent_id,c.expires_at,c.revision,coalesce(c.checkpoint,''),
+		EXISTS(SELECT 1 FROM operations o WHERE o.claim_id=c.claim_id AND o.state='started')
+		FROM claims c WHERE c.expires_at < ? ORDER BY c.expires_at,c.claim_id`, cutoff)
 	if err != nil {
 		return out, storage(err)
 	}
 	for rows.Next() {
 		var c claim
-		if err := rows.Scan(&c.id, &c.agent, &c.expires, &c.revision, &c.checkpoint); err != nil {
+		var protected int
+		if err := rows.Scan(&c.id, &c.agent, &c.expires, &c.revision, &c.checkpoint, &protected); err != nil {
 			rows.Close()
 			return out, storage(err)
 		}
-		resources, e := resourcesFor(tx, c.id)
-		if e != nil {
-			rows.Close()
-			return out, e
-		}
-		c.resources = resources
-		protected, e := hasStarted(tx, c.id)
-		if e != nil {
-			rows.Close()
-			return out, e
-		}
-		if protected {
+		if protected != 0 {
 			addSummary(out.protected, "expiredClaims", c.expires)
 		} else {
 			addSummary(out.eligible, "expiredClaims", c.expires)
@@ -241,10 +267,53 @@ func inspect(tx *store.Tx, cutoff, now int64) (inventory, error) {
 	if err := rows.Close(); err != nil {
 		return out, storage(err)
 	}
+	if len(out.retire) > 0 {
+		resRows, err := tx.QueryContext(ctx, `SELECT er.claim_id,er.resource
+			FROM epoch_resources er
+			JOIN claims c ON c.claim_id=er.claim_id
+			WHERE c.expires_at < ?
+			ORDER BY er.claim_id,er.position`, cutoff)
+		if err != nil {
+			return out, storage(err)
+		}
+		byClaim := make(map[string][]string, len(out.retire))
+		for resRows.Next() {
+			var cid, res string
+			if err := resRows.Scan(&cid, &res); err != nil {
+				resRows.Close()
+				return out, storage(err)
+			}
+			byClaim[cid] = append(byClaim[cid], res)
+		}
+		if err := resRows.Close(); err != nil {
+			return out, storage(err)
+		}
+		for i := range out.retire {
+			out.retire[i].resources = byClaim[out.retire[i].id]
+		}
+	}
 
 	// Epochs are considered as a single ordered stream. Once an epoch is
 	// retained, newer epochs cannot be deleted, preserving a truthful prefix.
-	epochRows, err := tx.QueryContext(context.Background(), `SELECT claim_id,acquired_seq,ended_recorded_at FROM epochs ORDER BY acquired_seq,claim_id`)
+	epochRows, err := tx.QueryContext(ctx, `WITH op_agg AS (
+		SELECT claim_id,
+		       MAX(CASE WHEN state = 'started' THEN 1 ELSE 0 END) AS has_started,
+		       MAX(request_not_after) AS max_not_after
+		FROM operations
+		GROUP BY claim_id
+	),
+	rec_agg AS (
+		SELECT claim_id, MAX(recorded_at) AS max_recorded_at
+		FROM reconciliations
+		GROUP BY claim_id
+	)
+	SELECT e.claim_id, e.acquired_seq, e.ended_at, e.ended_recorded_at,
+	       c.expires_at, COALESCE(o.has_started, 0), o.max_not_after, r.max_recorded_at
+	FROM epochs e
+	LEFT JOIN claims c ON c.claim_id = e.claim_id
+	LEFT JOIN op_agg o ON o.claim_id = e.claim_id
+	LEFT JOIN rec_agg r ON r.claim_id = e.claim_id
+	ORDER BY e.acquired_seq, e.claim_id`)
 	if err != nil {
 		return out, storage(err)
 	}
@@ -252,8 +321,9 @@ func inspect(tx *store.Tx, cutoff, now int64) (inventory, error) {
 	var retainedSeq int64
 	for epochRows.Next() {
 		var e epoch
-		var recorded sql.NullInt64
-		if err := epochRows.Scan(&e.id, &e.acquired, &recorded); err != nil {
+		var endedAt, recorded, claimExpires, maxOpNotAfter, maxRecAt sql.NullInt64
+		var hasStarted int
+		if err := epochRows.Scan(&e.id, &e.acquired, &endedAt, &recorded, &claimExpires, &hasStarted, &maxOpNotAfter, &maxRecAt); err != nil {
 			epochRows.Close()
 			return out, storage(err)
 		}
@@ -262,22 +332,17 @@ func inspect(tx *store.Tx, cutoff, now int64) (inventory, error) {
 		} else {
 			e.recorded = now
 		}
-		eligible, recordedAt, err := epochEligible(tx, e.id, cutoff, now)
-		if err != nil {
-			epochRows.Close()
-			return out, err
-		}
+		eligible := endedAt.Valid && recorded.Valid && recorded.Int64 < cutoff &&
+			hasStarted == 0 &&
+			!(maxOpNotAfter.Valid && maxOpNotAfter.Int64 > now) &&
+			!(maxRecAt.Valid && maxRecAt.Int64 >= cutoff)
 		if prefix && eligible {
+			recordedAt := maxInt64(recorded.Int64, maxInt64(maxOpNotAfter.Int64, maxRecAt.Int64))
 			out.deleteEpochs = append(out.deleteEpochs, e)
 			addSummary(out.eligible, "epochs", recordedAt)
 		} else {
 			prefix = false
-			active, activeErr := activeClaim(tx, e.id, now)
-			if activeErr != nil {
-				epochRows.Close()
-				return out, activeErr
-			}
-			if active {
+			if claimExpires.Valid && claimExpires.Int64 > now {
 				addSummary(out.protected, "activeClaims", now)
 			}
 			if retainedSeq == 0 || e.acquired < retainedSeq {
@@ -296,7 +361,7 @@ func inspect(tx *store.Tx, cutoff, now int64) (inventory, error) {
 	if boundary == 0 {
 		boundary = math.MaxInt64
 	}
-	eventRows, err := tx.QueryContext(context.Background(), `SELECT seq,at FROM events ORDER BY seq`)
+	eventRows, err := tx.QueryContext(ctx, `SELECT seq,at FROM events ORDER BY seq`)
 	if err != nil {
 		return out, storage(err)
 	}
@@ -318,12 +383,108 @@ func inspect(tx *store.Tx, cutoff, now int64) (inventory, error) {
 		addSummary(out.eligible, "events", e.at)
 	}
 	out.eventSummary = out.eligible["events"]
+
+	if err := inspectInvitesAndReplays(ctx, tx, cutoff, now, &out); err != nil {
+		return out, err
+	}
+
 	last, pruned, err := readWatermarks(tx)
 	if err != nil {
 		return out, err
 	}
 	out.last, out.pruned = strconv.FormatInt(last, 10), strconv.FormatInt(pruned, 10)
 	return out, nil
+}
+
+func inspectInvitesAndReplays(ctx context.Context, tx *store.Tx, cutoff, now int64, out *inventory) error {
+	redemptionRows, err := tx.QueryContext(ctx, `SELECT replay_until FROM invite_redemptions`)
+	if err != nil {
+		return storage(err)
+	}
+	for redemptionRows.Next() {
+		var replayUntil int64
+		if err := redemptionRows.Scan(&replayUntil); err != nil {
+			redemptionRows.Close()
+			return storage(err)
+		}
+		if replayUntil < cutoff {
+			addSummary(out.eligible, "inviteRedemptions", replayUntil)
+			out.deleteInviteRedemptions = append(out.deleteInviteRedemptions, replayUntil)
+		} else {
+			addSummary(out.protected, "inviteRedemptions", replayUntil)
+		}
+	}
+	if err := redemptionRows.Close(); err != nil {
+		return storage(err)
+	}
+
+	hasAdminReplays, err := tableExists(ctx, tx, "admin_operation_replays")
+	if err != nil {
+		return storage(err)
+	}
+	if hasAdminReplays {
+		replayRows, err := tx.QueryContext(ctx, `SELECT request_not_after FROM admin_operation_replays`)
+		if err != nil {
+			return storage(err)
+		}
+		for replayRows.Next() {
+			var notAfter int64
+			if err := replayRows.Scan(&notAfter); err != nil {
+				replayRows.Close()
+				return storage(err)
+			}
+			if notAfter < cutoff {
+				addSummary(out.eligible, "adminOperationReplays", notAfter)
+				out.deleteAdminReplays = append(out.deleteAdminReplays, notAfter)
+			} else {
+				addSummary(out.protected, "adminOperationReplays", notAfter)
+			}
+		}
+		if err := replayRows.Close(); err != nil {
+			return storage(err)
+		}
+	}
+
+	inviteRows, err := tx.QueryContext(ctx, `SELECT i.state, i.expires_at, i.used_at, i.revoked_at, i.request_not_after, r.replay_until
+		FROM invites i
+		LEFT JOIN invite_redemptions r ON r.invite_id = i.invite_id`)
+	if err != nil {
+		return storage(err)
+	}
+	for inviteRows.Next() {
+		var state string
+		var expiresAt, requestNotAfter int64
+		var usedAt, revokedAt, redemptionReplayUntil sql.NullInt64
+		if err := inviteRows.Scan(&state, &expiresAt, &usedAt, &revokedAt, &requestNotAfter, &redemptionReplayUntil); err != nil {
+			inviteRows.Close()
+			return storage(err)
+		}
+		var terminalAt int64
+		switch state {
+		case "used":
+			terminalAt = usedAt.Int64
+		case "revoked":
+			terminalAt = revokedAt.Int64
+		default:
+			terminalAt = expiresAt
+		}
+		redemptionSurvives := redemptionReplayUntil.Valid && redemptionReplayUntil.Int64 >= cutoff
+		if terminalAt < cutoff && requestNotAfter <= now && !redemptionSurvives {
+			addSummary(out.eligible, "invites", terminalAt)
+			out.deleteInvites = append(out.deleteInvites, terminalAt)
+		} else {
+			addSummary(out.protected, "invites", terminalAt)
+		}
+	}
+	return storage(inviteRows.Close())
+}
+
+func tableExists(ctx context.Context, tx *store.Tx, name string) (bool, error) {
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func addSummary(m map[string]Summary, key string, micros int64) {
@@ -337,70 +498,6 @@ func addSummary(m map[string]Summary, key string, micros int64) {
 		v.Newest = &t
 	}
 	m[key] = v
-}
-func resourcesFor(tx *store.Tx, id string) ([]string, error) {
-	rows, err := tx.QueryContext(context.Background(), `SELECT resource FROM epoch_resources WHERE claim_id=? ORDER BY position`, id)
-	if err != nil {
-		return nil, storage(err)
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var r string
-		if err := rows.Scan(&r); err != nil {
-			return nil, storage(err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-func activeClaim(tx *store.Tx, id string, now int64) (bool, error) {
-	var expires int64
-	if err := tx.QueryRowContext(context.Background(), `SELECT expires_at FROM claims WHERE claim_id=?`, id).Scan(&expires); err != nil {
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, storage(err)
-	}
-	return expires > now, nil
-}
-func hasStarted(tx *store.Tx, id string) (bool, error) {
-	var n int
-	if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM operations WHERE claim_id=? AND state='started'`, id).Scan(&n); err != nil {
-		return false, storage(err)
-	}
-	return n != 0, nil
-}
-func epochEligible(tx *store.Tx, id string, cutoff, now int64) (bool, int64, error) {
-	var ended, recorded sql.NullInt64
-	if err := tx.QueryRowContext(context.Background(), `SELECT ended_at,ended_recorded_at FROM epochs WHERE claim_id=?`, id).Scan(&ended, &recorded); err != nil {
-		return false, 0, storage(err)
-	}
-	if !ended.Valid || !recorded.Valid || recorded.Int64 >= cutoff {
-		return false, maxInt64(ended.Int64, recorded.Int64), nil
-	}
-	started, err := hasStarted(tx, id)
-	if err != nil {
-		return false, 0, err
-	}
-	if started {
-		return false, recorded.Int64, nil
-	}
-	var newest sql.NullInt64
-	if err := tx.QueryRowContext(context.Background(), `SELECT max(request_not_after) FROM operations WHERE claim_id=?`, id).Scan(&newest); err != nil {
-		return false, 0, storage(err)
-	}
-	if newest.Valid && newest.Int64 > now {
-		return false, newest.Int64, nil
-	}
-	var rec sql.NullInt64
-	if err := tx.QueryRowContext(context.Background(), `SELECT max(recorded_at) FROM reconciliations WHERE claim_id=?`, id).Scan(&rec); err != nil {
-		return false, 0, storage(err)
-	}
-	if rec.Valid && rec.Int64 >= cutoff {
-		return false, rec.Int64, nil
-	}
-	return true, maxInt64(recorded.Int64, maxInt64(newest.Int64, rec.Int64)), nil
 }
 func maxInt64(a, b int64) int64 {
 	if a > b {

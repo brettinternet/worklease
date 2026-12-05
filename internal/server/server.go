@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brettinternet/worklease/internal/gc"
 	"github.com/brettinternet/worklease/internal/lease"
 	"github.com/brettinternet/worklease/internal/reason"
 	"github.com/brettinternet/worklease/internal/store"
@@ -48,6 +50,8 @@ type Config struct {
 	MaxHold                   string   `yaml:"maxHold"`
 	MaxHoldMicros             int64    `yaml:"maxHoldMicros"`
 	ShutdownTimeout           string   `yaml:"shutdownTimeout"`
+	GCInterval                string   `yaml:"gcInterval"`
+	GCRetentionDays           float64  `yaml:"gcRetentionDays"`
 	HealthRate                int      `yaml:"healthRate"`
 	MetadataRate              int      `yaml:"metadataRate"`
 	EnrollmentRate            int      `yaml:"enrollmentRate"`
@@ -91,6 +95,7 @@ func LoadConfig(path string) (Config, error) {
 		"tlsCert": true, "tlsKey": true, "tlsCertFile": true, "tlsKeyFile": true,
 		"admittedPrefixes": true, "prefixes": true, "maxTTL": true, "maxTTLMicros": true,
 		"maxHold": true, "maxHoldMicros": true, "shutdownTimeout": true,
+		"gcInterval": true, "gcRetentionDays": true,
 		"healthRate": true, "metadataRate": true, "enrollmentRate": true,
 		"authenticatedRate": true, "maxConcurrentWatches": true, "maxWatchesPerInstallation": true,
 		"allowInsecureHTTP": true, "rateLimits": true,
@@ -276,6 +281,18 @@ func validateConfig(c Config, allowInsecureHTTP bool) error {
 	if c.MaxConcurrentWatches > 0 && c.MaxWatchesPerInstallation > c.MaxConcurrentWatches {
 		return reason.New(reason.ReasonConfigInvalid, "maxWatchesPerInstallation must not exceed maxConcurrentWatches")
 	}
+	gcInterval, e := parseDuration(c.GCInterval, 0, "gcInterval")
+	if e != nil {
+		return e
+	}
+	if c.GCRetentionDays != 0 {
+		if gcInterval == 0 {
+			return reason.New(reason.ReasonConfigInvalid, "gcRetentionDays requires gcInterval")
+		}
+		if math.IsNaN(c.GCRetentionDays) || math.IsInf(c.GCRetentionDays, 0) || c.GCRetentionDays <= 0 || c.GCRetentionDays > 36500 {
+			return reason.New(reason.ReasonConfigInvalid, "gcRetentionDays must be greater than 0 and at most 36500")
+		}
+	}
 	if !allowInsecureHTTP && (c.TLSCert == "" || c.TLSKey == "") {
 		return reason.New(reason.ReasonConfigInvalid, "TLS certificate and key are required")
 	}
@@ -292,17 +309,19 @@ func validateConfig(c Config, allowInsecureHTTP bool) error {
 
 type RateConfig struct{ Health, Metadata, Enrollment, Authenticated int }
 type Server struct {
-	cfg      Config
-	service  *lease.Service
-	store    *store.Store
-	lock     *store.HostedLock
-	changes  *watch.Broadcaster
-	http     *http.Server
-	cancel   context.CancelFunc
-	rates    *limiter
-	watches  *watchLimiter
-	logger   *log.Logger
-	shutdown time.Duration
+	cfg             Config
+	service         *lease.Service
+	store           *store.Store
+	lock            *store.HostedLock
+	changes         *watch.Broadcaster
+	http            *http.Server
+	cancel          context.CancelFunc
+	rates           *limiter
+	watches         *watchLimiter
+	logger          *log.Logger
+	shutdown        time.Duration
+	gcInterval      time.Duration
+	gcRetentionDays float64
 }
 
 func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Logger) (*Server, error) {
@@ -343,6 +362,7 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 	if authRate == 0 {
 		authRate = defaultAuthenticatedRate
 	}
+	gcInterval, _ := parseDuration(cfg.GCInterval, 0, "gcInterval")
 	s := &Server{
 		cfg:     cfg,
 		service: svc,
@@ -357,9 +377,11 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 				Authenticated: authRate,
 			},
 		},
-		watches:  newWatchLimiter(cfg.MaxConcurrentWatches, cfg.MaxWatchesPerInstallation),
-		logger:   logger,
-		shutdown: shutdown,
+		watches:         newWatchLimiter(cfg.MaxConcurrentWatches, cfg.MaxWatchesPerInstallation),
+		logger:          logger,
+		shutdown:        shutdown,
+		gcInterval:      gcInterval,
+		gcRetentionDays: cfg.GCRetentionDays,
 	}
 	s.http = &http.Server{Addr: cfg.Listen, Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	return s, nil
@@ -398,6 +420,26 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		endpoint = transport + "://" + listener.Addr().String()
 	}
 	s.logger.Printf("listening address=%s transport=%s advertisedEndpoint=%s", listener.Addr().String(), transport, endpoint)
+	var gcWG sync.WaitGroup
+	var cancelGC context.CancelFunc
+	if s.gcInterval > 0 {
+		var gcCtx context.Context
+		gcCtx, cancelGC = context.WithCancel(context.Background())
+		retentionDays := s.gcRetentionDays
+		if retentionDays == 0 {
+			retentionDays = gc.DefaultRetentionDays
+		}
+		s.logger.Printf("scheduled gc enabled interval=%s retentionDays=%g", s.gcInterval, retentionDays)
+		gcWG.Add(1)
+		go func() {
+			defer gcWG.Done()
+			s.runScheduledGC(gcCtx)
+		}()
+		defer func() {
+			cancelGC()
+			gcWG.Wait()
+		}()
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- s.http.Serve(serveListener) }()
 	select {
@@ -407,6 +449,9 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		}
 		return err
 	case <-ctx.Done():
+		if cancelGC != nil {
+			cancelGC()
+		}
 		// First stop admission and allow ordinary in-flight requests to drain.
 		// At the bounded deadline, cancel long polls and force-close stragglers.
 		shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), s.shutdown)
@@ -428,6 +473,62 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		return nil
 	}
 }
+func (s *Server) runScheduledGC(ctx context.Context) {
+	ticker := time.NewTicker(s.gcInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runScheduledGCTick(ctx)
+		}
+	}
+}
+
+func (s *Server) runScheduledGCTick(ctx context.Context) {
+	now := time.Now().UTC()
+	var result gc.Result
+	var skippedRecovery bool
+	err := s.store.WriteAt(ctx, now, func(tx *store.Tx) error {
+		var recoveryMode int
+		if err := tx.QueryRowContext(ctx, `SELECT recovery_mode FROM recovery_state WHERE singleton=1`).Scan(&recoveryMode); err != nil {
+			return err
+		}
+		if recoveryMode != 0 {
+			skippedRecovery = true
+			return nil
+		}
+		var collectErr error
+		result, collectErr = gc.NewTransaction(tx).Collect(ctx, gc.Request{
+			RetentionDays: s.gcRetentionDays,
+			Apply:         true,
+			Now:           now,
+		})
+		return collectErr
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Printf("scheduled gc failed: %v", err)
+		}
+		return
+	}
+	if skippedRecovery {
+		return
+	}
+	if len(result.Retired) > 0 || len(result.Collected) > 0 {
+		s.logger.Printf("scheduled gc applied retired=%d collected=%d prunedThrough=%s", sumSummaries(result.Retired), sumSummaries(result.Collected), result.PrunedThrough)
+	}
+}
+
+func sumSummaries(values map[string]gc.Summary) int {
+	total := 0
+	for _, v := range values {
+		total += v.Count
+	}
+	return total
+}
+
 func (s *Server) Close() error {
 	if s.cancel != nil {
 		s.cancel()

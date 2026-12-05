@@ -22,6 +22,7 @@ local default, or reports the missing required input without guessing.
 | `runs wait` | Report missing run ID | Read-only; points to `worklease runs` |
 | `runs stop` | Report missing run ID | Signals only the named live run |
 | `runs ack` | Report missing run IDs | Requires IDs or explicit `--finished` |
+| `runs prune` | Preview removable finished runs | Never deletes without `--apply`; never touches live runs |
 | `replace-file` | Report missing path/content | Requires explicit replacement inputs |
 | `history` | Show global lifecycle history | Read-only |
 | `events` | Show lifecycle events | Read-only |

@@ -165,7 +165,15 @@ worklease runs show RUN_ID     # record plus log tail
 worklease runs wait RUN_ID     # block until it ends; exits with the worker's status
 worklease runs stop RUN_ID     # SIGTERM the worker; the supervisor still releases
 worklease runs ack --finished  # hide finished runs from the default list
+worklease runs prune --older-than 168h          # preview removable finished runs
+worklease runs prune --older-than 168h --apply  # remove finished records and logs
 ```
+
+Choose `worklease run` as the default wrapper when you want bounded, detached,
+or waiting command supervision with automatic claim acquisition, renewal,
+release, and local log/result inspection. Choose `worklease exec` only when you
+already hold a claim and need a low-level guarded operation recorded in SQLite
+with operation-ID replay and explicit `op reconcile` takeover semantics.
 
 With `--resource`, the run acquires one claim under its own session
 (`run-RUN_ID`) before starting the worker, renews it while the worker lives,
@@ -210,6 +218,10 @@ also copies it to stderr. `runs` derives health: `abandoned` when the
 supervisor process is gone or stopped updating the record, and `idle` when the
 worker has written nothing for 10 minutes. Idle is informational only. A run
 record is local convenience state, not a claim or provider progress.
+
+`worklease runs prune [--older-than DURATION] [--acknowledged] [--apply]`
+previews (by default) or removes finished run records along with their `.log`,
+`.result.json`, and `.stop` files. Live or unterminated runs are never touched.
 
 Worklease stages a fresh claim ID, credential, and the current acquire inputs as
 a pending exact request, then publishes ready state only after validating the

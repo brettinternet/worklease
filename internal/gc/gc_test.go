@@ -589,3 +589,107 @@ func watermark(t *testing.T, st *store.Store, key string) string {
 	}
 	return value
 }
+
+func TestCollectPrunesInvitesRedemptionsAndAdminReplays(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	st, err := store.Open(ctx, t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cutoff := now.Add(-24 * time.Hour)
+	oldAt := cutoff.Add(-time.Hour).UnixMicro()
+	freshAt := cutoff.Add(time.Hour).UnixMicro()
+	issuedAt := cutoff.Add(-48 * time.Hour).UnixMicro()
+	restoreID := st.RestoreID()
+	actorID := strings.Repeat("a", 32)
+	reqHash := strings.Repeat("b", 64)
+	credHash := strings.Repeat("c", 64)
+
+	if err := st.WriteAt(ctx, now, func(tx *store.Tx) error {
+		// 1. Used invite whose redemption replay_until < cutoff -> both eligible & pruned.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invites(invite_id,invite_hash,role,label,issued_at,expires_at,restore_id,issue_operation_id,issue_request_hash,request_not_after,state,used_at,used_by_installation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("1", 32), strings.Repeat("1", 64), "write", "used-old", issuedAt, oldAt, restoreID, strings.Repeat("1", 32), reqHash, oldAt, "used", oldAt, actorID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invite_redemptions(invite_id,request_id,request_hash,request_not_after,expected_restore_id,installation_id,credential_hash,result,redeemed_at,replay_until) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("1", 32), strings.Repeat("1", 32), reqHash, oldAt, restoreID, actorID, credHash, `{}`, oldAt, oldAt); err != nil {
+			return err
+		}
+		// 2. Used invite whose used_at < cutoff, but redemption replay_until >= cutoff -> both protected (FK safe).
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invites(invite_id,invite_hash,role,label,issued_at,expires_at,restore_id,issue_operation_id,issue_request_hash,request_not_after,state,used_at,used_by_installation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("2", 32), strings.Repeat("2", 64), "write", "used-fk-protected", issuedAt, oldAt, restoreID, strings.Repeat("2", 32), reqHash, oldAt, "used", oldAt, actorID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invite_redemptions(invite_id,request_id,request_hash,request_not_after,expected_restore_id,installation_id,credential_hash,result,redeemed_at,replay_until) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("2", 32), strings.Repeat("2", 32), reqHash, freshAt, restoreID, actorID, credHash, `{}`, oldAt, freshAt); err != nil {
+			return err
+		}
+		// 3. Revoked invite older than cutoff -> eligible.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invites(invite_id,invite_hash,role,label,issued_at,expires_at,restore_id,issue_operation_id,issue_request_hash,request_not_after,state,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("3", 32), strings.Repeat("3", 64), "write", "revoked-old", issuedAt, oldAt, restoreID, strings.Repeat("3", 32), reqHash, oldAt, "revoked", oldAt); err != nil {
+			return err
+		}
+		// 4. Revoked invite newer than cutoff -> protected.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invites(invite_id,invite_hash,role,label,issued_at,expires_at,restore_id,issue_operation_id,issue_request_hash,request_not_after,state,revoked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("4", 32), strings.Repeat("4", 64), "write", "revoked-fresh", issuedAt, freshAt, restoreID, strings.Repeat("4", 32), reqHash, oldAt, "revoked", freshAt); err != nil {
+			return err
+		}
+		// 5. Active invite expired before cutoff -> eligible.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invites(invite_id,invite_hash,role,label,issued_at,expires_at,restore_id,issue_operation_id,issue_request_hash,request_not_after,state) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("5", 32), strings.Repeat("5", 64), "write", "active-expired", issuedAt, oldAt, restoreID, strings.Repeat("5", 32), reqHash, oldAt, "active"); err != nil {
+			return err
+		}
+		// 6. Active invite not yet expired -> protected.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO invites(invite_id,invite_hash,role,label,issued_at,expires_at,restore_id,issue_operation_id,issue_request_hash,request_not_after,state) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			strings.Repeat("6", 32), strings.Repeat("6", 64), "write", "active-live", issuedAt, freshAt, restoreID, strings.Repeat("6", 32), reqHash, oldAt, "active"); err != nil {
+			return err
+		}
+		// 7. Admin operation replays: one expired, one active.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO admin_operation_replays(actor_installation_id,operation_id,request_hash,request_not_after,result) VALUES(?,?,?,?,?)`,
+			actorID, strings.Repeat("1", 32), reqHash, oldAt, `{}`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO admin_operation_replays(actor_installation_id,operation_id,request_hash,request_not_after,result) VALUES(?,?,?,?,?)`,
+			actorID, strings.Repeat("2", 32), reqHash, freshAt, `{}`); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err := New(st).Collect(ctx, Request{Cutoff: cutoff, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.Eligible["invites"].Count != 3 || preview.Protected["invites"].Count != 3 {
+		t.Fatalf("preview invites eligible=%+v protected=%+v", preview.Eligible["invites"], preview.Protected["invites"])
+	}
+	if preview.Eligible["inviteRedemptions"].Count != 1 || preview.Protected["inviteRedemptions"].Count != 1 {
+		t.Fatalf("preview redemptions eligible=%+v protected=%+v", preview.Eligible["inviteRedemptions"], preview.Protected["inviteRedemptions"])
+	}
+	if preview.Eligible["adminOperationReplays"].Count != 1 || preview.Protected["adminOperationReplays"].Count != 1 {
+		t.Fatalf("preview replays eligible=%+v protected=%+v", preview.Eligible["adminOperationReplays"], preview.Protected["adminOperationReplays"])
+	}
+
+	applied, err := New(st).Collect(ctx, Request{Cutoff: cutoff, Now: now, Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.Collected["invites"].Count != 3 || applied.Collected["inviteRedemptions"].Count != 1 || applied.Collected["adminOperationReplays"].Count != 1 {
+		t.Fatalf("applied collected=%+v", applied.Collected)
+	}
+	if got := countRows(t, st, "invites"); got != 3 {
+		t.Fatalf("remaining invites=%d want 3", got)
+	}
+	if got := countRows(t, st, "invite_redemptions"); got != 1 {
+		t.Fatalf("remaining invite_redemptions=%d want 1", got)
+	}
+	if got := countRows(t, st, "admin_operation_replays"); got != 1 {
+		t.Fatalf("remaining admin_operation_replays=%d want 1", got)
+	}
+}

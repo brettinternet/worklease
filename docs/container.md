@@ -108,6 +108,11 @@ according to that system's policy. A TLS-terminating proxy is optional; if used,
 follow the server's trusted-edge requirements rather than passing identity
 headers as authorization.
 
+To bound SQLite growth without an external cron job, add optional `gcInterval`
+(for example `6h`) and optional `gcRetentionDays` (default `30`) to
+`server.yaml` before starting the container. Scheduled retention is disabled
+when `gcInterval` is omitted.
+
 ## Backup and upgrade
 
 A restart or stop-before-start image upgrade reuses the mounted home unchanged.

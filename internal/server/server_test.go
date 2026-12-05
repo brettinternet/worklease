@@ -916,3 +916,98 @@ func TestHostedWatchEventDrivenWakeups(t *testing.T) {
 		t.Fatal("hosted watch did not wake on installation revocation")
 	}
 }
+
+func TestScheduledGCConfigAndLifecycle(t *testing.T) {
+	t.Parallel()
+	// Omitted GC fields remain valid (backward-compatible).
+	base := testConfig()
+	if err := validateConfig(base, true); err != nil {
+		t.Fatalf("omitted gc fields rejected: %v", err)
+	}
+	// gcRetentionDays without gcInterval is rejected.
+	bad := testConfig()
+	bad.GCRetentionDays = 7
+	if err := validateConfig(bad, true); err == nil {
+		t.Fatal("gcRetentionDays without gcInterval accepted")
+	}
+	// Invalid gcInterval is rejected.
+	bad = testConfig()
+	bad.GCInterval = "-1s"
+	if err := validateConfig(bad, true); err == nil {
+		t.Fatal("negative gcInterval accepted")
+	}
+
+	// End-to-end: scheduled GC runs on Serve and stops cleanly on shutdown.
+	home := t.TempDir()
+	if err := store.MarkHosted(home); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := store.AcquireHostedLock(context.Background(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(context.Background(), home, store.Options{HostedWriter: true, HostedLock: lock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lease.New(st, nil, nil, lease.Defaults{}).HostedInitialize(context.Background(), strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	// Insert an expired admin replay older than 1 day so scheduled GC has concrete work to prune.
+	oldAt := time.Now().UTC().Add(-48 * time.Hour).UnixMicro()
+	if err := st.Write(context.Background(), func(tx *store.Tx) error {
+		_, err := tx.ExecContext(context.Background(), `INSERT INTO admin_operation_replays(actor_installation_id,operation_id,request_hash,request_not_after,result) VALUES(?,?,?,?,?)`,
+			strings.Repeat("a", 32), strings.Repeat("1", 32), strings.Repeat("b", 64), oldAt, `{}`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteHostedReady(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testConfig()
+	cfg.Home = home
+	cfg.Listen = "127.0.0.1:0"
+	cfg.GCInterval = "20ms"
+	cfg.GCRetentionDays = 1
+	var logs bytes.Buffer
+	srv, err := New(context.Background(), cfg, true, log.New(&logs, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, true) }()
+
+	// Poll the store until scheduled GC prunes the expired replay row.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var remaining int
+		readErr := srv.store.Read(context.Background(), func(tx *store.Tx) error {
+			return tx.QueryRowContext(context.Background(), `SELECT count(*) FROM admin_operation_replays`).Scan(&remaining)
+		})
+		if readErr == nil && remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("scheduled GC did not prune expired replay within deadline (remaining=%d, err=%v, logs=%s)", remaining, readErr, logs.String())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned error on shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not stop cleanly on shutdown")
+	}
+}

@@ -185,11 +185,22 @@ func runsCommand(s *boundary) *urfave.Command {
 			return s.handle(cmd, ackRuns(s, cmd))
 		},
 	}
+	prune := &urfave.Command{
+		Name: "prune", Usage: "preview or remove finished run records and logs", UsageText: "worklease runs prune [--older-than DURATION] [--acknowledged] [--apply]",
+		Flags: []urfave.Flag{
+			&urfave.DurationFlag{Name: "older-than", Usage: "only prune finished runs older than `DURATION`", HideDefault: true},
+			&urfave.BoolFlag{Name: "acknowledged", Usage: "only prune acknowledged runs"},
+			&urfave.BoolFlag{Name: "apply", Usage: "remove eligible runs; without it the command only previews"},
+		},
+		Action: func(_ context.Context, cmd *urfave.Command) error {
+			return s.handle(cmd, pruneRuns(s, cmd))
+		},
+	}
 	command := &urfave.Command{
-		Name: "runs", Usage: "inspect supervised runs", UsageText: "worklease runs [--all]\nworklease runs show|wait|stop|ack ...",
-		Description: "Inspect workers started with worklease run. The default list shows live runs and finished runs that are not yet acknowledged.\n\nExamples:\n  worklease runs\n  worklease runs show ID\n  worklease runs wait ID --timeout 1h\n  worklease runs ack --finished",
+		Name: "runs", Usage: "inspect supervised runs", UsageText: "worklease runs [--all]\nworklease runs show|wait|stop|ack|prune ...",
+		Description: "Inspect workers started with worklease run. The default list shows live runs and finished runs that are not yet acknowledged.\n\nExamples:\n  worklease runs\n  worklease runs show ID\n  worklease runs wait ID --timeout 1h\n  worklease runs ack --finished\n  worklease runs prune --older-than 168h --apply",
 		Flags:       []urfave.Flag{&urfave.BoolFlag{Name: "all", Usage: "include acknowledged runs"}},
-		Commands:    []*urfave.Command{show, wait, stop, ack},
+		Commands:    []*urfave.Command{show, wait, stop, ack, prune},
 		Action: func(_ context.Context, cmd *urfave.Command) error {
 			if cmd.Args().Len() > 0 {
 				return s.handle(cmd, reason.Invalid(fmt.Sprintf("unknown command %q", cmd.Args().First())))
@@ -278,6 +289,71 @@ func ackRuns(s *boundary, cmd *urfave.Command) error {
 	}
 	_, err := fmt.Fprintf(s.writer, "acknowledged %s\n", countText(len(acked), "run"))
 	return err
+}
+
+func pruneRuns(s *boundary, cmd *urfave.Command) error {
+	if cmd.Args().Len() > 0 {
+		return reason.Invalid("runs prune takes no positional arguments")
+	}
+	var olderThan time.Duration
+	if cmd.IsSet("older-than") {
+		olderThan = cmd.Duration("older-than")
+		if olderThan <= 0 {
+			return reason.Invalid("older-than must be positive")
+		}
+	}
+	result, err := runStore().Prune(runs.PruneOptions{
+		OlderThan:        olderThan,
+		AcknowledgedOnly: cmd.Bool("acknowledged"),
+		Apply:            cmd.Bool("apply"),
+		Now:              time.Now().UTC(),
+	})
+	if err != nil {
+		return err
+	}
+	if s.jsonRequested(cmd) {
+		data := map[string]any{
+			"dryRun":    result.DryRun,
+			"eligible":  result.Eligible,
+			"protected": result.Protected,
+			"bytes":     result.Bytes,
+		}
+		if result.Cutoff != nil {
+			data["cutoff"] = result.Cutoff
+		}
+		if !result.DryRun {
+			data["removed"] = result.Removed
+		}
+		return output.WriteSuccess(s.writer, "runs-prune", data)
+	}
+	title := "runs prune applied"
+	lines := []string{}
+	if result.DryRun {
+		title = "runs prune preview"
+		lines = append(lines, "mode: preview")
+		if result.Cutoff != nil {
+			lines = append(lines, "cutoff: "+result.Cutoff.UTC().Format(time.RFC3339))
+		}
+		lines = append(lines, fmt.Sprintf("eligible: %s (%d bytes)", countText(len(result.Eligible), "run"), result.Bytes))
+		lines = append(lines, fmt.Sprintf("protected: %s", countText(result.Protected, "run")))
+		hint := []string{"worklease", "runs", "prune"}
+		if cmd.IsSet("older-than") {
+			hint = append(hint, "--older-than", olderThan.String())
+		}
+		if cmd.Bool("acknowledged") {
+			hint = append(hint, "--acknowledged")
+		}
+		hint = append(hint, "--apply")
+		lines = append(lines, "hint: "+strings.Join(hint, " "))
+	} else {
+		lines = append(lines, "mode: apply")
+		if result.Cutoff != nil {
+			lines = append(lines, "cutoff: "+result.Cutoff.UTC().Format(time.RFC3339))
+		}
+		lines = append(lines, fmt.Sprintf("removed: %s (%d bytes)", countText(len(result.Removed), "run"), result.Bytes))
+		lines = append(lines, fmt.Sprintf("protected: %s", countText(result.Protected, "run")))
+	}
+	return writeLines(s.writer, title, lines)
 }
 
 // runExitError maps a finished run to the waiter's exit status.

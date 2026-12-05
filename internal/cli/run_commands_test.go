@@ -309,3 +309,53 @@ func TestRunWorkerCannotReacquireButMayReleaseEarly(t *testing.T) {
 		t.Fatalf("acquire refusal: %s", data)
 	}
 }
+
+func TestRunsPruneCLI(t *testing.T) {
+	stateHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	st := runStore()
+	oldEnd := time.Now().UTC().Add(-48 * time.Hour)
+	finished := runs.Record{ID: runs.NewID(oldEnd, "abcdef01"), State: runs.StateExited, StartedAt: oldEnd.Add(-time.Minute), UpdatedAt: oldEnd, EndedAt: &oldEnd, Acknowledged: true}
+	live := runs.Record{ID: runs.NewID(oldEnd, "abcdef02"), State: runs.StateRunning, StartedAt: oldEnd, UpdatedAt: time.Now().UTC()}
+	for _, r := range []runs.Record{finished, live} {
+		if err := st.Create(r); err != nil {
+			t.Fatal(err)
+		}
+		logPath, _ := st.LogPath(r.ID)
+		if err := os.WriteFile(logPath, []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Text preview (default dry-run) does not delete anything and prints apply hint.
+	var textOut bytes.Buffer
+	if err := Run(context.Background(), []string{"worklease", "runs", "prune", "--older-than", "1h", "--acknowledged"}, "", "", "", &textOut, &textOut); err != nil {
+		t.Fatalf("runs prune preview: %v %s", err, textOut.String())
+	}
+	if !strings.Contains(textOut.String(), "mode: preview") || !strings.Contains(textOut.String(), "--apply") {
+		t.Fatalf("unexpected preview text: %s", textOut.String())
+	}
+	if _, err := st.Read(finished.ID); err != nil {
+		t.Fatalf("preview removed finished run: %v", err)
+	}
+
+	// JSON apply removes finished run and leaves live run untouched.
+	var jsonOut bytes.Buffer
+	if err := Run(context.Background(), []string{"worklease", "--json", "runs", "prune", "--older-than", "1h", "--acknowledged", "--apply"}, "", "", "", &jsonOut, &jsonOut); err != nil {
+		t.Fatalf("runs prune apply: %v %s", err, jsonOut.String())
+	}
+	var env struct {
+		DryRun    bool     `json:"dryRun"`
+		Removed   []string `json:"removed"`
+		Protected int      `json:"protected"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &env); err != nil {
+		t.Fatalf("decode json: %v %s", err, jsonOut.String())
+	}
+	if env.DryRun || len(env.Removed) != 1 || env.Removed[0] != finished.ID || env.Protected != 1 {
+		t.Fatalf("unexpected prune result: %+v", env)
+	}
+	if _, err := st.Read(live.ID); err != nil {
+		t.Fatalf("live run removed: %v", err)
+	}
+}

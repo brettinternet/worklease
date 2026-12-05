@@ -241,6 +241,110 @@ func (s Store) List() ([]Record, error) {
 	return records, nil
 }
 
+// PruneOptions selects finished run records and artifacts to preview or remove.
+type PruneOptions struct {
+	OlderThan        time.Duration
+	AcknowledgedOnly bool
+	Apply            bool
+	Now              time.Time
+}
+
+// PruneResult reports the runs eligible for, protected from, or removed by Prune.
+type PruneResult struct {
+	DryRun    bool       `json:"dryRun"`
+	Cutoff    *time.Time `json:"cutoff,omitempty"`
+	Eligible  []string   `json:"eligible"`
+	Removed   []string   `json:"removed,omitempty"`
+	Protected int        `json:"protected"`
+	Bytes     int64      `json:"bytes"`
+}
+
+// Prune previews or deletes finished run records and their log, result, and
+// stop files without touching live or unterminated runs.
+func (s Store) Prune(opts PruneOptions) (PruneResult, error) {
+	if opts.OlderThan < 0 {
+		return PruneResult{}, fmt.Errorf("older-than must not be negative")
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	result := PruneResult{
+		DryRun:   !opts.Apply,
+		Eligible: []string{},
+	}
+	if opts.OlderThan > 0 {
+		c := now.Add(-opts.OlderThan)
+		result.Cutoff = &c
+	}
+	records, err := s.List()
+	if err != nil {
+		return PruneResult{}, err
+	}
+	// Remove auxiliary artifacts before the record so a partial failure leaves
+	// the run discoverable for retry.
+	suffixes := []string{".log", ".result.json", ".stop", ".json"}
+	for _, r := range records {
+		if !r.Terminal() {
+			result.Protected++
+			continue
+		}
+		if opts.AcknowledgedOnly && !r.Acknowledged {
+			result.Protected++
+			continue
+		}
+		if result.Cutoff != nil {
+			finishedAt := r.UpdatedAt
+			if r.EndedAt != nil && !r.EndedAt.IsZero() {
+				finishedAt = *r.EndedAt
+			}
+			if !finishedAt.Before(*result.Cutoff) {
+				result.Protected++
+				continue
+			}
+		}
+		result.Eligible = append(result.Eligible, r.ID)
+		for _, suffix := range suffixes {
+			path, pathErr := s.path(r.ID, suffix)
+			if pathErr != nil {
+				return PruneResult{}, pathErr
+			}
+			result.Bytes += fileSizeNoFollow(path)
+		}
+	}
+	if !opts.Apply {
+		return result, nil
+	}
+	result.Removed = make([]string, 0, len(result.Eligible))
+	for _, id := range result.Eligible {
+		for _, suffix := range suffixes {
+			path, pathErr := s.path(id, suffix)
+			if pathErr != nil {
+				return PruneResult{}, pathErr
+			}
+			if err := handle.RemoveOwnerPrivate(path); err != nil {
+				return PruneResult{}, err
+			}
+		}
+		result.Removed = append(result.Removed, id)
+	}
+	return result, nil
+}
+
+func fileSizeNoFollow(path string) int64 {
+	f, err := privfs.OpenNoFollow(path, os.O_RDONLY, 0)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return 0
+	}
+	return st.Size()
+}
+
 // Terminal reports whether the supervisor has finished with the run.
 func (r Record) Terminal() bool {
 	return r.State == StateExited || r.State == StateLost || r.State == StateFailed

@@ -159,6 +159,8 @@ Configuration rules:
 | `admittedPrefixes` | `prefixes` | Required |
 | `maxTTL` | — | 1s–1h |
 | `maxHold` | — | 1s–24h |
+| `gcInterval` | — | Optional positive duration; enables periodic automatic retention (disabled when omitted) |
+| `gcRetentionDays` | — | Optional positive number up to 36500 (default 30 when `gcInterval` is set; requires `gcInterval`) |
 | `healthRate`, `metadataRate`, `enrollmentRate` | nested `rateLimits` | Positive (per-source requests/minute) |
 | `authenticatedRate` | `rateLimits.authenticated` | Optional, positive (default `1200` requests/minute per installation; renewals use a dedicated bucket of the same limit so readers cannot starve heartbeats or operation renewals) |
 | `maxConcurrentWatches` | — | Optional, positive (default `256` active `/v1/watch` requests server-wide) |

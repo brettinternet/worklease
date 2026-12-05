@@ -95,3 +95,78 @@ func TestStoreListsNewestFirstAndRejectsUnsafeIDs(t *testing.T) {
 		t.Fatal("path-like run ID accepted")
 	}
 }
+
+func TestStorePrunePreviewsAndRemovesFinishedRunsWithoutTouchingLive(t *testing.T) {
+	t.Parallel()
+	store := Store{Dir: filepath.Join(t.TempDir(), "runs")}
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	oldEnd := now.Add(-48 * time.Hour)
+	recentEnd := now.Add(-10 * time.Minute)
+
+	live := Record{ID: NewID(now.Add(-72*time.Hour), "00000001"), State: StateRunning, StartedAt: now.Add(-72 * time.Hour), UpdatedAt: now}
+	oldUnacked := Record{ID: NewID(oldEnd, "00000002"), State: StateExited, StartedAt: oldEnd.Add(-time.Minute), UpdatedAt: oldEnd, EndedAt: &oldEnd}
+	oldAcked := Record{ID: NewID(oldEnd, "00000003"), State: StateFailed, StartedAt: oldEnd.Add(-time.Minute), UpdatedAt: oldEnd, EndedAt: &oldEnd, Acknowledged: true}
+	recentAcked := Record{ID: NewID(recentEnd, "00000004"), State: StateExited, StartedAt: recentEnd.Add(-time.Minute), UpdatedAt: recentEnd, EndedAt: &recentEnd, Acknowledged: true}
+
+	for _, r := range []Record{live, oldUnacked, oldAcked, recentAcked} {
+		if err := store.Create(r); err != nil {
+			t.Fatal(err)
+		}
+		logPath, err := store.LogPath(r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(logPath, []byte("log output\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resPath, _ := store.ResultPath(oldAcked.ID)
+	if err := os.WriteFile(resPath, []byte(`{"outcome":"done"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RequestStop(oldAcked.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Preview with --older-than 24h and --acknowledged: only oldAcked is eligible.
+	preview, err := store.Prune(PruneOptions{OlderThan: 24 * time.Hour, AcknowledgedOnly: true, Apply: false, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !preview.DryRun || len(preview.Eligible) != 1 || preview.Eligible[0] != oldAcked.ID || preview.Protected != 3 || preview.Bytes <= 0 {
+		t.Fatalf("preview=%+v", preview)
+	}
+	// Dry run leaves files intact.
+	if _, err := store.Read(oldAcked.ID); err != nil {
+		t.Fatalf("dry run removed record: %v", err)
+	}
+
+	// Apply removes oldAcked and all its artifacts (.json, .log, .result.json, .stop).
+	applied, err := store.Prune(PruneOptions{OlderThan: 24 * time.Hour, AcknowledgedOnly: true, Apply: true, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.DryRun || len(applied.Removed) != 1 || applied.Removed[0] != oldAcked.ID || applied.Protected != 3 {
+		t.Fatalf("applied=%+v", applied)
+	}
+	for _, suffix := range []string{".json", ".log", ".result.json", ".stop"} {
+		if _, err := os.Lstat(filepath.Join(store.Dir, oldAcked.ID+suffix)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s%s to be removed, got err=%v", oldAcked.ID, suffix, err)
+		}
+	}
+	// Live run and its log are untouched even when pruning all finished runs.
+	allApplied, err := store.Prune(PruneOptions{Apply: true, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allApplied.Removed) != 2 || allApplied.Protected != 1 {
+		t.Fatalf("allApplied=%+v", allApplied)
+	}
+	if _, err := store.Read(live.ID); err != nil {
+		t.Fatalf("live run was removed: %v", err)
+	}
+	liveLog, _ := store.LogPath(live.ID)
+	if _, err := os.Lstat(liveLog); err != nil {
+		t.Fatalf("live run log was removed: %v", err)
+	}
+}
