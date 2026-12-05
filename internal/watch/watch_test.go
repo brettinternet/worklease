@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -496,4 +497,269 @@ func countClaims(t *testing.T, st *store.Store) int {
 		t.Fatal(err)
 	}
 	return count
+}
+
+func TestWaitWithNotifierWakesOnCommitWithoutPolling(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	broadcaster := NewBroadcaster()
+	st, err := store.Open(ctx, t.TempDir(), store.Options{OnCommit: broadcaster.Notify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cursor := ledger.EncodeCursor(st.AuthorityID(), st.RestoreID(), "events", ledger.ResourcesFilter([]string{"r"}), 0)
+	var checks atomic.Int64
+	scannedOnce := make(chan struct{})
+	check := func(context.Context, *store.Tx) error {
+		if checks.Add(1) == 2 {
+			close(scannedOnce)
+		}
+		return nil
+	}
+
+	resultCh := make(chan Result, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		// PollInterval is far larger than the test deadline so wakeup must
+		// come from the commit broadcaster, not polling.
+		res, waitErr := Wait(ctx, st, Request{
+			Cursor:       cursor,
+			Resources:    []string{"r"},
+			Timeout:      30 * time.Second,
+			PollInterval: 30 * time.Second,
+			Check:        check,
+			Notifier:     broadcaster,
+		})
+		resultCh <- res
+		errCh <- waitErr
+	}()
+
+	select {
+	case <-scannedOnce:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not finish initial scan")
+	}
+
+	if err := st.Write(ctx, func(tx *store.Tx) error {
+		_, err := tx.AppendEvent(store.Event{At: time.Now().UTC(), Kind: "released", Resources: []string{"r"}, ClaimID: strings.Repeat("1", 32)})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case res := <-resultCh:
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+		if res.Event == nil || res.Event.ClaimID != strings.Repeat("1", 32) {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("notifier-backed watch did not wake on commit")
+	}
+	if got := checks.Load(); got > 4 {
+		t.Fatalf("unexpectedly high read transaction count: %d", got)
+	}
+}
+
+func TestWaitWithNotifierDoesNotMissCommitDuringSnapshot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	broadcaster := NewBroadcaster()
+	st, err := store.Open(ctx, t.TempDir(), store.Options{OnCommit: broadcaster.Notify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var once sync.Once
+	check := func(checkCtx context.Context, tx *store.Tx) error {
+		var watermark string
+		if err := tx.QueryRowContext(checkCtx, `SELECT value FROM meta WHERE key='last_event_seq'`).Scan(&watermark); err != nil {
+			return err
+		}
+		var writeErr error
+		once.Do(func() {
+			// Commit while the initial snapshot read transaction holds the
+			// pre-commit SQLite snapshot so snapshot cannot observe it, proving
+			// the channel captured before snapshot wakes the watcher immediately.
+			writeErr = st.Write(ctx, func(wtx *store.Tx) error {
+				_, err := wtx.AppendEvent(store.Event{At: time.Now().UTC(), Kind: "acquired", Resources: []string{"r"}, ClaimID: strings.Repeat("2", 32)})
+				return err
+			})
+		})
+		return writeErr
+	}
+
+	resultCh := make(chan Result, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, waitErr := Wait(ctx, st, Request{
+			Resources:    []string{"r"},
+			Until:        "change",
+			Timeout:      30 * time.Second,
+			PollInterval: 30 * time.Second,
+			Check:        check,
+			Notifier:     broadcaster,
+		})
+		resultCh <- res
+		errCh <- waitErr
+	}()
+
+	select {
+	case res := <-resultCh:
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+		if !res.Changed {
+			t.Fatalf("expected change after concurrent commit, got %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch missed commit that occurred during initial snapshot")
+	}
+}
+
+func TestWaitWithNotifierWakesOnLazyExpiryWithoutWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	broadcaster := NewBroadcaster()
+	st, err := store.Open(ctx, t.TempDir(), store.Options{OnCommit: broadcaster.Notify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for _, until := range []string{"free", "change"} {
+		t.Run(until, func(t *testing.T) {
+			claimID := strings.Repeat("3", 32)
+			if until == "change" {
+				claimID = strings.Repeat("4", 32)
+			}
+			resource := "r-" + until
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			expiresAt := now.Add(150 * time.Millisecond)
+			if err := st.WriteAt(ctx, now, func(tx *store.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO claims(claim_id,token_hash,revision,agent_id,session_id,work_key,guarantee,local_replace_allowed,acquired_at,ttl_us,heartbeat_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, claimID, "hash", 1, "a", "s", "w", "local-coordination", 1, now.UnixMicro(), 150_000, now.UnixMicro(), expiresAt.UnixMicro()); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `INSERT INTO claim_resources(resource,claim_id,position) VALUES(?,?,?)`, resource, claimID, 0)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			before := countClaims(t, st)
+			var checks atomic.Int64
+			res, err := Wait(ctx, st, Request{
+				Resources:    []string{resource},
+				Until:        until,
+				Timeout:      5 * time.Second,
+				PollInterval: 30 * time.Second,
+				Check: func(context.Context, *store.Tx) error {
+					checks.Add(1)
+					return nil
+				},
+				Notifier: broadcaster,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.TimedOut {
+				t.Fatalf("watch timed out instead of waking on lazy expiry: %+v", res)
+			}
+			if until == "free" && !res.Free {
+				t.Fatalf("expected free=true, got %+v", res)
+			}
+			if until == "change" && !res.Changed {
+				t.Fatalf("expected changed=true, got %+v", res)
+			}
+			if after := countClaims(t, st); after != before {
+				t.Fatalf("watch mutated claims on lazy expiry: before=%d after=%d", before, after)
+			}
+			if got := checks.Load(); got > 4 {
+				t.Fatalf("expected near-zero read transactions before expiry, got %d", got)
+			}
+		})
+	}
+}
+
+func TestWaitWithNotifierIdleConcurrentWatchersStayQuiet(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	broadcaster := NewBroadcaster()
+	st, err := store.Open(ctx, t.TempDir(), store.Options{OnCommit: broadcaster.Notify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := st.WriteAt(ctx, now, func(tx *store.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO claims(claim_id,token_hash,revision,agent_id,session_id,work_key,guarantee,local_replace_allowed,acquired_at,ttl_us,heartbeat_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, strings.Repeat("5", 32), "hash", 1, "a", "s", "w", "local-coordination", 1, now.UnixMicro(), int64(time.Minute/time.Microsecond), now.UnixMicro(), now.Add(time.Minute).UnixMicro()); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO claim_resources(resource,claim_id,position) VALUES(?,?,?)`, "busy", strings.Repeat("5", 32), 0)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const watchers = 8
+	var totalChecks atomic.Int64
+	var ready sync.WaitGroup
+	ready.Add(watchers)
+	done := make(chan error, watchers)
+	cursor := ledger.EncodeCursor(st.AuthorityID(), st.RestoreID(), "events", ledger.ResourcesFilter([]string{"busy"}), 0)
+
+	for i := range watchers {
+		req := Request{
+			Resources:    []string{"busy"},
+			Until:        "free",
+			Timeout:      10 * time.Second,
+			PollInterval: DefaultFallbackPoll,
+			Notifier:     broadcaster,
+		}
+		if i%2 == 1 {
+			req.Cursor = cursor
+			req.Until = ""
+		}
+		var first sync.Once
+		req.Check = func(context.Context, *store.Tx) error {
+			totalChecks.Add(1)
+			first.Do(ready.Done)
+			return nil
+		}
+		go func() {
+			_, err := Wait(ctx, st, req)
+			done <- err
+		}()
+	}
+
+	ready.Wait()
+	// Allow enough idle wall time that 250ms polling would have executed dozens
+	// of read transactions across 8 concurrent watchers.
+	time.Sleep(600 * time.Millisecond)
+	idleChecks := totalChecks.Load()
+	cancel()
+
+	for range watchers {
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected watcher error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("watcher did not exit after cancel")
+		}
+	}
+
+	// 4 --until watchers do 1 initial snapshot read each (=4); 4 cursor
+	// watchers do 1 snapshot + 1 initial scan (=8). Total should stay at 12.
+	if idleChecks > int64(watchers*2) {
+		t.Fatalf("idle watchers executed %d read transactions (expected <= %d)", idleChecks, watchers*2)
+	}
 }

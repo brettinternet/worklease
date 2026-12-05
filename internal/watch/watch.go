@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/brettinternet/worklease/internal/ledger"
@@ -15,12 +16,55 @@ import (
 )
 
 const (
-	DefaultTimeout = 30 * time.Second
-	MaxTimeout     = time.Hour // Bounds polling cost and orphan lifetime; longer waits resume from NextCursor.
-	DefaultPoll    = 250 * time.Millisecond
-	MinPoll        = 50 * time.Millisecond
-	MaxPoll        = 500 * time.Millisecond
+	DefaultTimeout      = 30 * time.Second
+	MaxTimeout          = time.Hour // Bounds polling cost and orphan lifetime; longer waits resume from NextCursor.
+	DefaultPoll         = 250 * time.Millisecond
+	MinPoll             = 50 * time.Millisecond
+	MaxPoll             = 500 * time.Millisecond
+	DefaultFallbackPoll = 5 * time.Second
 )
+
+// ChangeNotifier signals in-process authority commits to active watchers.
+// Changed returns a channel that is closed when the next commit occurs.
+// Callers must obtain the channel before reading a snapshot so concurrent
+// commits are never missed.
+type ChangeNotifier interface {
+	Changed() <-chan struct{}
+}
+
+// Broadcaster is a lock-minimal ChangeNotifier for a single-writer in-process
+// authority. Notify closes and replaces the current channel, waking all active
+// waiters without per-watcher registration or goroutines.
+type Broadcaster struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+// NewBroadcaster returns an initialized Broadcaster.
+func NewBroadcaster() *Broadcaster {
+	return &Broadcaster{ch: make(chan struct{})}
+}
+
+// Changed returns a channel that is closed on the next Notify call.
+func (b *Broadcaster) Changed() <-chan struct{} {
+	b.mu.Lock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	ch := b.ch
+	b.mu.Unlock()
+	return ch
+}
+
+// Notify wakes all goroutines waiting on previously returned Changed channels.
+func (b *Broadcaster) Notify() {
+	b.mu.Lock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = make(chan struct{})
+	}
+	b.mu.Unlock()
+}
 
 type Clock interface{ Now() time.Time }
 type wallClock struct{}
@@ -35,6 +79,7 @@ type Request struct {
 	PollInterval time.Duration
 	Clock        Clock
 	Check        ledger.TransactionCheck
+	Notifier     ChangeNotifier
 }
 
 type ResourceState struct {
@@ -116,14 +161,26 @@ func Wait(ctx context.Context, st *store.Store, req Request) (Result, error) {
 		return Result{}, err
 	}
 	poll := req.PollInterval
-	if poll == 0 {
-		poll = DefaultPoll
-	}
-	if poll < MinPoll {
-		poll = MinPoll
-	}
-	if poll > MaxPoll {
-		poll = MaxPoll
+	if req.Notifier != nil {
+		if poll == 0 {
+			poll = DefaultFallbackPoll
+		}
+		if poll < MinPoll {
+			poll = MinPoll
+		}
+		if poll > MaxTimeout {
+			poll = MaxTimeout
+		}
+	} else {
+		if poll == 0 {
+			poll = DefaultPoll
+		}
+		if poll < MinPoll {
+			poll = MinPoll
+		}
+		if poll > MaxPoll {
+			poll = MaxPoll
+		}
 	}
 	clock := req.Clock
 	if clock == nil {
@@ -145,6 +202,10 @@ func Wait(ctx context.Context, st *store.Store, req Request) (Result, error) {
 	watchCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	result := Result{AuthorityID: st.AuthorityID(), Cursor: req.Cursor, NextCursor: req.Cursor, Resources: []ResourceState{}}
+	var changed <-chan struct{}
+	if req.Notifier != nil {
+		changed = req.Notifier.Changed()
+	}
 	position, initial, gap, err := snapshot(watchCtx, st, req.Resources, req.Cursor, filter, clock.Now(), req.Check)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -173,92 +234,109 @@ func Wait(ctx context.Context, st *store.Store, req Request) (Result, error) {
 		return result, nil
 	}
 	canScanEvents := st.AuthorityID() != "" && !st.Empty()
+	// Without a cursor, snapshot already observed the latest watermark and
+	// resource state; with a notifier, sleep directly until a commit, lazy
+	// expiry, or fallback tick instead of immediately re-reading.
+	skipFirstRead := req.Notifier != nil && req.Cursor == ""
 	for {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		if !time.Now().Before(deadline) {
-			result.TimedOut = true
-			return result, nil
-		}
-		if canScanEvents && (req.Cursor != "" || req.Until != "") {
-			scan, scanErr := ledger.NewChecked(st, req.Check).ScanEvents(watchCtx, result.NextCursor, filter)
-			if scanErr != nil {
-				if ctx.Err() != nil {
-					return result, ctx.Err()
+		if !skipFirstRead {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			if !time.Now().Before(deadline) {
+				result.TimedOut = true
+				return result, nil
+			}
+			if req.Notifier != nil {
+				changed = req.Notifier.Changed()
+			}
+			if canScanEvents && (req.Cursor != "" || req.Until != "") {
+				scan, scanErr := ledger.NewChecked(st, req.Check).ScanEvents(watchCtx, result.NextCursor, filter)
+				if scanErr != nil {
+					if ctx.Err() != nil {
+						return result, ctx.Err()
+					}
+					if !time.Now().Before(deadline) {
+						result.NextCursor = positionCursor(st, filter, scanPosition(scan, result.NextCursor))
+						result.TimedOut = true
+						return result, nil
+					}
+					return result, scanErr
+				}
+				// A completed scan owns its terminal result even when the deadline
+				// expires concurrently. Returning timeout first would advance past an
+				// event or gap that the caller never received.
+				if scan.Gap {
+					result.Gap, result.ResetCursor, result.NextCursor = true, scan.NextCursor, scan.NextCursor
+					return result, nil
+				}
+				result.NextCursor = scan.NextCursor
+				if result.Cursor == "" && len(scan.Events) > 0 {
+					result.Cursor = scan.NextCursor
+				}
+				if len(scan.Events) > 0 {
+					if req.Until == "" {
+						result.Event = &scan.Events[0]
+						return result, nil
+					}
+					if req.Until == "change" {
+						result.Changed = true
+						return result, nil
+					}
 				}
 				if !time.Now().Before(deadline) {
-					result.NextCursor = positionCursor(st, filter, scanPosition(scan, result.NextCursor))
 					result.TimedOut = true
 					return result, nil
 				}
-				return result, scanErr
 			}
-			// A completed scan owns its terminal result even when the deadline
-			// expires concurrently. Returning timeout first would advance past an
-			// event or gap that the caller never received.
-			if scan.Gap {
-				result.Gap, result.ResetCursor, result.NextCursor = true, scan.NextCursor, scan.NextCursor
-				return result, nil
-			}
-			result.NextCursor = scan.NextCursor
-			if result.Cursor == "" && len(scan.Events) > 0 {
-				result.Cursor = scan.NextCursor
-			}
-			if len(scan.Events) > 0 {
-				if req.Until == "" {
-					result.Event = &scan.Events[0]
+			if req.Until != "" {
+				observation, stateErr := readState(watchCtx, st, req.Resources, clock.Now(), req.Check)
+				if stateErr != nil {
+					if ctx.Err() != nil {
+						return result, ctx.Err()
+					}
+					if !time.Now().Before(deadline) {
+						result.TimedOut = true
+						return result, nil
+					}
+					return result, stateErr
+				}
+				if !time.Now().Before(deadline) {
+					result.TimedOut = true
 					return result, nil
 				}
-				if req.Until == "change" {
+				result.Resources, result.Free = observation.States, observation.Free
+				result.UnresolvedPredecessor = observation.Unresolved
+				result.UnresolvedOperations = operationIDs(observation.Unresolved)
+				current := stateMap(observation.States)
+				if req.Until == "free" && observation.Free {
+					return result, nil
+				}
+				if req.Until == "change" && statesChanged(previousStates, current) {
 					result.Changed = true
 					return result, nil
 				}
-			}
-			if !time.Now().Before(deadline) {
-				result.TimedOut = true
-				return result, nil
+				previousStates = current
 			}
 		}
-		if req.Until != "" {
-			observation, stateErr := readState(watchCtx, st, req.Resources, clock.Now(), req.Check)
-			if stateErr != nil {
-				if ctx.Err() != nil {
-					return result, ctx.Err()
-				}
-				if !time.Now().Before(deadline) {
-					result.TimedOut = true
-					return result, nil
-				}
-				return result, stateErr
-			}
-			if !time.Now().Before(deadline) {
-				result.TimedOut = true
-				return result, nil
-			}
-			result.Resources, result.Free = observation.States, observation.Free
-			result.UnresolvedPredecessor = observation.Unresolved
-			result.UnresolvedOperations = operationIDs(observation.Unresolved)
-			current := stateMap(observation.States)
-			if req.Until == "free" && observation.Free {
-				return result, nil
-			}
-			if req.Until == "change" && statesChanged(previousStates, current) {
-				result.Changed = true
-				return result, nil
-			}
-			previousStates = current
-		}
+		skipFirstRead = false
 		wait := poll
 		if req.Until != "" {
-			if expiry, ok := nearestExpiry(result.Resources, clock.Now()); ok {
-				untilExpiry := time.Until(expiry)
-				if untilExpiry > 0 && untilExpiry < wait {
+			if expiry, ok := nearestActiveExpiry(result.Resources); ok {
+				untilExpiry := expiry.Sub(clock.Now())
+				if untilExpiry <= 0 {
+					continue
+				}
+				if untilExpiry < wait {
 					wait = untilExpiry
 				}
 			}
 		}
 		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			result.TimedOut = true
+			return result, nil
+		}
 		if remaining < wait {
 			wait = remaining
 		}
@@ -274,6 +352,8 @@ func Wait(ctx context.Context, st *store.Store, req Request) (Result, error) {
 			}
 			result.TimedOut = true
 			return result, nil
+		case <-changed:
+			stopTimer(timer)
 		case <-timer.C:
 		}
 	}
@@ -539,10 +619,10 @@ func statesChanged(old, current map[string]string) bool {
 	}
 	return false
 }
-func nearestExpiry(values []ResourceState, now time.Time) (time.Time, bool) {
+func nearestActiveExpiry(values []ResourceState) (time.Time, bool) {
 	var nearest time.Time
 	for _, value := range values {
-		if value.State == "active" && value.ExpiresAt.After(now) && (nearest.IsZero() || value.ExpiresAt.Before(nearest)) {
+		if value.State == "active" && !value.ExpiresAt.IsZero() && (nearest.IsZero() || value.ExpiresAt.Before(nearest)) {
 			nearest = value.ExpiresAt
 		}
 	}

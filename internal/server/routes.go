@@ -442,7 +442,15 @@ func (s *Server) watch(ctx context.Context, r *http.Request, b []byte) (any, err
 	if q.TimeoutMicros < 0 || q.TimeoutMicros > 30_000_000 {
 		return nil, reason.Invalid("watch timeout must be between 0 and 30 seconds")
 	}
-	return watch.Wait(ctx, s.store, watch.Request{Cursor: q.Cursor, Resources: q.Resources, Until: q.Until, Timeout: micros(q.TimeoutMicros), PollInterval: watch.DefaultPoll, Check: s.service.RemoteTransactionCheck(a, "read")})
+	return watch.Wait(ctx, s.store, watch.Request{
+		Cursor:       q.Cursor,
+		Resources:    q.Resources,
+		Until:        q.Until,
+		Timeout:      micros(q.TimeoutMicros),
+		PollInterval: watch.DefaultFallbackPoll,
+		Check:        s.service.RemoteTransactionCheck(a, "read"),
+		Notifier:     s.changes,
+	})
 }
 
 type gcWire struct {

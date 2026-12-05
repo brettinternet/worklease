@@ -400,3 +400,214 @@ func cloneMap(source map[string]any) map[string]any {
 	}
 	return result
 }
+
+func TestHostedWatchEventDrivenWakeups(t *testing.T) {
+	t.Parallel()
+	srv, invite := newHostedTestServer(t)
+	metadata := request(t, srv, http.MethodGet, "/.well-known/worklease", nil, nil)
+	if metadata.Code != http.StatusOK {
+		t.Fatalf("metadata status = %d: %s", metadata.Code, metadata.Body.String())
+	}
+	var discovered envelope
+	if err := json.Unmarshal(metadata.Body.Bytes(), &discovered); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	adminCred := strings.Repeat("b", 64)
+	adminID := strings.Repeat("1", 32)
+	enrollAdmin := map[string]any{
+		"protocolVersion":   ProtocolVersion,
+		"authorityId":       discovered.AuthorityID,
+		"expectedRestoreId": discovered.RestoreID,
+		"requestId":         strings.Repeat("2", 32),
+		"requestNotAfter":   deadline,
+		"installationId":    adminID,
+		"label":             "admin",
+	}
+	if res := request(t, srv, http.MethodPost, "/v1/enroll", enrollAdmin, map[string]string{
+		"Authorization": "Invite " + invite,
+		"Worklease-New-Installation-Authorization": "Bearer " + adminCred,
+	}); res.Code != http.StatusOK {
+		t.Fatalf("enroll admin = %d: %s", res.Code, res.Body.String())
+	}
+
+	adminActor := lease.RemoteActor{AuthorityID: discovered.AuthorityID, ExpectedRestoreID: discovered.RestoreID, Credential: adminCred}
+	readInviteSecret := strings.Repeat("d", 64)
+	readInviteID := strings.Repeat("6", 32)
+	if _, err := srv.service.IssueInvite(context.Background(), adminActor, lease.IssueInviteRequest{
+		OperationID:     readInviteID,
+		RequestNotAfter: time.Now().UTC().Add(time.Hour),
+		InviteID:        readInviteID,
+		Role:            "read",
+		Label:           "watcher",
+		InviteSha256:    lease.HashSecret(readInviteSecret),
+	}); err != nil {
+		t.Fatalf("issue read invite: %v", err)
+	}
+	readCred := strings.Repeat("e", 64)
+	readID := strings.Repeat("7", 32)
+	enrollRead := map[string]any{
+		"protocolVersion":   ProtocolVersion,
+		"authorityId":       discovered.AuthorityID,
+		"expectedRestoreId": discovered.RestoreID,
+		"requestId":         readID,
+		"requestNotAfter":   deadline,
+		"installationId":    readID,
+		"label":             "watcher",
+	}
+	if res := request(t, srv, http.MethodPost, "/v1/enroll", enrollRead, map[string]string{
+		"Authorization": "Invite " + readInviteSecret,
+		"Worklease-New-Installation-Authorization": "Bearer " + readCred,
+	}); res.Code != http.StatusOK {
+		t.Fatalf("enroll read = %d: %s", res.Code, res.Body.String())
+	}
+
+	common := map[string]any{
+		"protocolVersion":   ProtocolVersion,
+		"authorityId":       discovered.AuthorityID,
+		"expectedRestoreId": discovered.RestoreID,
+	}
+	startWatch := func(cred string, until string, timeout time.Duration) (chan *httptest.ResponseRecorder, context.CancelFunc) {
+		body := cloneMap(common)
+		body["resources"] = []string{"coordination:watch"}
+		body["until"] = until
+		body["timeoutMicros"] = int64(timeout / time.Microsecond)
+		encoded, _ := json.Marshal(body)
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/v1/watch", bytes.NewReader(encoded)).WithContext(ctx)
+		req.Header.Set("Worklease-Protocol-Version", ProtocolVersion)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.Header.Set("Authorization", "Bearer "+cred)
+		rec := httptest.NewRecorder()
+		ch := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			srv.Handler().ServeHTTP(rec, req)
+			ch <- rec
+		}()
+		return ch, cancel
+	}
+
+	// Acquire a claim with a long TTL so only event-driven commits wake the watchers.
+	claimID := strings.Repeat("3", 32)
+	claimToken := strings.Repeat("c", 64)
+	acquire := cloneMap(common)
+	acquire["claimId"], acquire["resources"] = claimID, []string{"coordination:watch"}
+	acquire["agentId"], acquire["sessionId"], acquire["workKey"] = "agent", "session", "work"
+	acquire["ttlMicros"], acquire["maxHoldMicros"], acquire["requestNotAfter"] = int64(time.Minute/time.Microsecond), int64(time.Hour/time.Microsecond), deadline
+	acquired := request(t, srv, http.MethodPost, "/v1/claims/acquire", acquire, map[string]string{
+		"Authorization":                     "Bearer " + adminCred,
+		"Worklease-New-Claim-Authorization": "Bearer " + claimToken,
+	})
+	if acquired.Code != http.StatusOK {
+		t.Fatalf("acquire = %d: %s", acquired.Code, acquired.Body.String())
+	}
+
+	// 1. Transfer wakes --until change immediately.
+	watchCh, cancelWatch := startWatch(readCred, "change", 30*time.Second)
+	defer cancelWatch()
+	time.Sleep(25 * time.Millisecond)
+
+	successorID := strings.Repeat("4", 32)
+	successorToken := strings.Repeat("f", 64)
+	transfer := cloneMap(common)
+	transfer["claimId"], transfer["revision"] = claimID, 1
+	transfer["operationId"], transfer["requestNotAfter"] = strings.Repeat("a", 32), deadline
+	transfer["successorClaimId"], transfer["toAgent"], transfer["toSession"], transfer["toWorkKey"] = successorID, "agent2", "session2", "work2"
+	transfer["ttlMicros"] = int64(time.Minute / time.Microsecond)
+	transferred := request(t, srv, http.MethodPost, "/v1/claims/transfer", transfer, map[string]string{
+		"Authorization":                     "Bearer " + adminCred,
+		"Worklease-Claim-Authorization":     "Bearer " + claimToken,
+		"Worklease-New-Claim-Authorization": "Bearer " + successorToken,
+	})
+	if transferred.Code != http.StatusOK {
+		t.Fatalf("transfer = %d: %s", transferred.Code, transferred.Body.String())
+	}
+	select {
+	case rec := <-watchCh:
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"changed":true`) {
+			t.Fatalf("watch after transfer = %d: %s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not wake on transfer commit")
+	}
+
+	// 2. Release wakes --until free immediately.
+	watchCh, cancelWatch2 := startWatch(readCred, "free", 30*time.Second)
+	defer cancelWatch2()
+	time.Sleep(25 * time.Millisecond)
+
+	release := cloneMap(common)
+	release["claimId"], release["revision"] = successorID, 1
+	release["operationId"], release["requestNotAfter"], release["reason"] = strings.Repeat("b", 32), deadline, "done"
+	released := request(t, srv, http.MethodPost, "/v1/claims/release", release, map[string]string{
+		"Authorization":                 "Bearer " + adminCred,
+		"Worklease-Claim-Authorization": "Bearer " + successorToken,
+	})
+	if released.Code != http.StatusOK {
+		t.Fatalf("release = %d: %s", released.Code, released.Body.String())
+	}
+	select {
+	case rec := <-watchCh:
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"free":true`) {
+			t.Fatalf("watch after release = %d: %s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not wake on release commit")
+	}
+
+	// 3. Lazy expiry wakes --until free via earliest expires_at timer without mutating SQLite.
+	expiryClaimID := strings.Repeat("5", 32)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := srv.store.WriteAt(context.Background(), now, func(tx *store.Tx) error {
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO claims(claim_id,token_hash,revision,agent_id,session_id,work_key,guarantee,local_replace_allowed,acquired_at,ttl_us,heartbeat_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			expiryClaimID, "hash", 1, "a", "s", "w", "local-coordination", 0, now.UnixMicro(), 150_000, now.UnixMicro(), now.Add(150*time.Millisecond).UnixMicro()); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(context.Background(), `INSERT INTO claim_resources(resource,claim_id,position) VALUES(?,?,?)`, "coordination:watch", expiryClaimID, 0)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	watchCh, cancelWatch3 := startWatch(readCred, "free", 5*time.Second)
+	defer cancelWatch3()
+	select {
+	case rec := <-watchCh:
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"free":true`) {
+			t.Fatalf("watch after lazy expiry = %d: %s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("hosted watch did not wake on lazy expiry")
+	}
+	var remainingClaims int
+	if err := srv.store.Read(context.Background(), func(tx *store.Tx) error {
+		return tx.QueryRowContext(context.Background(), `SELECT count(*) FROM claims WHERE claim_id=?`, expiryClaimID).Scan(&remainingClaims)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if remainingClaims != 1 {
+		t.Fatalf("hosted watch mutated claim on lazy expiry: remaining=%d", remainingClaims)
+	}
+
+	// 4. Installation revocation wakes an active watcher immediately via RemoteTransactionCheck.
+	watchCh, cancelWatch4 := startWatch(readCred, "change", 30*time.Second)
+	defer cancelWatch4()
+	time.Sleep(25 * time.Millisecond)
+
+	revoke := cloneMap(common)
+	revoke["operationId"], revoke["requestNotAfter"], revoke["installationId"] = strings.Repeat("c", 32), deadline, readID
+	revoked := request(t, srv, http.MethodPost, "/v1/admin/installations/revoke", revoke, map[string]string{
+		"Authorization": "Bearer " + adminCred,
+	})
+	if revoked.Code != http.StatusOK {
+		t.Fatalf("revoke installation = %d: %s", revoked.Code, revoked.Body.String())
+	}
+	select {
+	case rec := <-watchCh:
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), reason.ReasonInstallationRevoked) {
+			t.Fatalf("watch after installation revocation = %d: %s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("hosted watch did not wake on installation revocation")
+	}
+}

@@ -34,6 +34,9 @@ type Options struct {
 	// HostedLock is an already-acquired lock used by offline operations that
 	// must replace or initialize SQLite without releasing the writer fence.
 	HostedLock *HostedLock
+	// OnCommit is invoked after a write transaction commits (or returns an
+	// uncertain commit outcome). It must be non-blocking.
+	OnCommit func()
 }
 
 // Store is the local SQLite authority. A read-only Store may represent an
@@ -47,6 +50,7 @@ type Store struct {
 	readOnly   bool
 	hosted     bool
 	hostedLock *hostedLock
+	onCommit   func()
 }
 
 // Open opens an authority under home. Read-only opens never create or chmod
@@ -79,7 +83,7 @@ func Open(ctx context.Context, home string, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	st := &Store{home: dir, homePath: resolved, readOnly: opts.ReadOnly}
+	st := &Store{home: dir, homePath: resolved, readOnly: opts.ReadOnly, onCommit: opts.OnCommit}
 	marked, err := hostedMarker(dir)
 	if err != nil {
 		_ = st.Close()
@@ -382,10 +386,21 @@ func (s *Store) write(ctx context.Context, probe ReadbackProbe, fn func(*Tx) err
 		_, err := tx.ExecContext(ctx, `UPDATE meta SET value = CASE WHEN CAST(value AS INTEGER) > ? THEN value ELSE ? END WHERE key='last_observed_at'`, observedAt, fmt.Sprintf("%d", observedAt))
 		return err
 	}
+	var err error
 	if probe != nil {
-		return s.driver.WriteWithReadback(ctx, probe, apply)
+		err = s.driver.WriteWithReadback(ctx, probe, apply)
+	} else {
+		err = s.driver.Write(ctx, apply)
 	}
-	return s.driver.Write(ctx, apply)
+	if s.onCommit != nil && (err == nil || commitMayHaveCommitted(err)) {
+		s.onCommit()
+	}
+	return err
+}
+
+func commitMayHaveCommitted(err error) bool {
+	var commitErr *CommitError
+	return errors.As(err, &commitErr) && (commitErr.Outcome == CommitCommitted || commitErr.Outcome == CommitUnknown)
 }
 
 // Read executes one typed deferred transaction. The callback is not invoked

@@ -249,6 +249,7 @@ type Server struct {
 	service  *lease.Service
 	store    *store.Store
 	lock     *store.HostedLock
+	changes  *watch.Broadcaster
 	http     *http.Server
 	cancel   context.CancelFunc
 	rates    *limiter
@@ -267,7 +268,8 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 	if err != nil {
 		return nil, err
 	}
-	st, err := store.Open(ctx, cfg.Home, store.Options{HostedWriter: true, RequireHostedReady: true, HostedLock: lock})
+	changes := watch.NewBroadcaster()
+	st, err := store.Open(ctx, cfg.Home, store.Options{HostedWriter: true, RequireHostedReady: true, HostedLock: lock, OnCommit: changes.Notify})
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -289,7 +291,7 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *log.Lo
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	s := &Server{cfg: cfg, service: svc, store: st, lock: lock, rates: &limiter{limits: RateConfig{cfg.HealthRate, cfg.MetadataRate, cfg.EnrollmentRate}}, logger: logger, shutdown: shutdown}
+	s := &Server{cfg: cfg, service: svc, store: st, lock: lock, changes: changes, rates: &limiter{limits: RateConfig{cfg.HealthRate, cfg.MetadataRate, cfg.EnrollmentRate}}, logger: logger, shutdown: shutdown}
 	s.http = &http.Server{Addr: cfg.Listen, Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 35 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	return s, nil
 }
