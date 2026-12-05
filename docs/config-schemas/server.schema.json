@@ -21,12 +21,16 @@
     "maxHold": {"type": "string", "minLength": 1},
     "maxHoldMicros": {"type": "integer", "minimum": 1},
     "shutdownTimeout": {"type": "string"},
+    "gcInterval": {"type": "string", "minLength": 1},
+    "gcRetentionDays": {"type": "number", "exclusiveMinimum": 0, "maximum": 36500},
     "healthRate": {"type": "integer", "minimum": 1},
     "metadataRate": {"type": "integer", "minimum": 1},
     "enrollmentRate": {"type": "integer", "minimum": 1},
     "authenticatedRate": {"type": "integer", "minimum": 1},
     "maxConcurrentWatches": {"type": "integer", "minimum": 1},
     "maxWatchesPerInstallation": {"type": "integer", "minimum": 1},
+    "logFormat": {"type": "string", "enum": ["text", "json"]},
+    "metricsListen": {"type": "string", "minLength": 1},
     "allowInsecureHTTP": {"type": "boolean"},
     "rateLimits": {
       "type": "object",
@@ -50,6 +54,9 @@
     {"anyOf": [{"required": ["metadataRate"]}, {"properties": {"rateLimits": {"type": "object", "required": ["metadata"]}}, "required": ["rateLimits"]}]},
     {"anyOf": [{"required": ["enrollmentRate"]}, {"properties": {"rateLimits": {"type": "object", "required": ["enrollment"]}}, "required": ["rateLimits"]}]}
   ],
+  "dependentRequired": {
+    "gcRetentionDays": ["gcInterval"]
+  },
   "additionalProperties": false,
   "$defs": {
     "prefixes": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
