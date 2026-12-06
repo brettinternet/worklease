@@ -13,8 +13,8 @@ import (
 )
 
 func runClaims(ctx context.Context, cmd *urfave.Command, s *boundary) error {
-	tuiCtx, stopHangup := watchHangup(ctx)
-	defer stopHangup()
+	tuiCtx, stopSignals := SignalContext(ctx)
+	defer stopSignals()
 	tuiCtx, cancel := context.WithCancel(tuiCtx)
 	defer cancel()
 	backend, err := authorityFor(tuiCtx, cmd, false)
@@ -76,14 +76,17 @@ func runClaims(ctx context.Context, cmd *urfave.Command, s *boundary) error {
 	}
 	resume.Report()
 	stopContinue := watchContinue(tuiCtx, resume.Report)
-	program := tea.NewProgram(model, tea.WithOutput(s.writer), tea.WithContext(tuiCtx), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	// SignalContext already handles SIGINT, SIGTERM, and SIGHUP via tuiCtx.
+	// Disable Bubble Tea's built-in signal handler, which can deadlock sending
+	// QuitMsg on an unbuffered channel after external context cancellation.
+	program := tea.NewProgram(model, tea.WithOutput(s.writer), tea.WithContext(tuiCtx), tea.WithoutSignalHandler(), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	final, runErr := program.Run()
 	stopContinue()
 	userQuit := false
 	if result, ok := final.(claimsui.Model); ok {
 		userQuit = result.UserQuit()
 	}
-	if (userQuit && tuiCtx.Err() == nil && runErr == nil) || errors.Is(context.Cause(ctx), ErrUserInterrupt) || errors.Is(runErr, tea.ErrInterrupted) {
+	if (userQuit && tuiCtx.Err() == nil && runErr == nil) || errors.Is(context.Cause(tuiCtx), ErrUserInterrupt) || errors.Is(runErr, tea.ErrInterrupted) {
 		resume.Clear()
 	}
 	if tuiCtx.Err() != nil || errors.Is(runErr, tea.ErrInterrupted) {

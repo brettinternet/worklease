@@ -269,6 +269,15 @@ func TestClaimsTUIOSC7577Lifecycle(t *testing.T) {
 			wantClear: true,
 		},
 		{
+			name: "sigint_clears",
+			action: func(t *testing.T, _ *os.File, cmd *exec.Cmd) {
+				if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantClear: true,
+		},
+		{
 			name: "sigterm_preserves",
 			action: func(t *testing.T, _ *os.File, cmd *exec.Cmd) {
 				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
