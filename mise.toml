@@ -3,12 +3,12 @@ backlog = "github:brettinternet/backlog"
 
 [tools]
 go = "1.27.4"
-backlog = "0.17.0"
+backlog = { version = "latest", minimum_release_age = "0" }
 betterleaks = "1.10.1"
 lefthook = "2.3.1"
 "go:honnef.co/go/tools/cmd/staticcheck" = "v0.8.2"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.9.0"
-lima = "2.3.0"
+lima = "latest"
 
 [tasks]
 cli = "go run ./cmd/worklease"
