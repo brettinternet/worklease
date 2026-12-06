@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.16.0 - 2026-12-06
+
+### Added
+
+- Support the Program Resume Protocol (OSC 7577) so supporting terminals can relaunch the Claims TUI (including `--home`, `--config`, `--profile`, and `--local` target flags), non-JSON terminal `worklease watch`, and terminal `worklease serve` after a restart, crash, or reboot. Records clear on normal exit or user interrupt (`q`, `ctrl-c`, `SIGINT`), stay intact on `SIGTERM` or `SIGHUP`, re-report on `SIGCONT`, and strip `OSC7577_TOKEN` from child environments.
+
 ## 1.15.0 - 2026-12-05
 
 ### Added
