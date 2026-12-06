@@ -1,10 +1,14 @@
+[tool_alias]
+backlog = "github:brettinternet/backlog"
+
 [tools]
 go = "1.27.4"
-"github:brettinternet/backlog" = "latest"
-lefthook = "latest"
+backlog = "0.17.0"
+betterleaks = "1.10.1"
+lefthook = "2.3.1"
 "go:honnef.co/go/tools/cmd/staticcheck" = "v0.8.2"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.9.0"
-lima = "latest"
+lima = "2.3.0"
 
 [tasks]
 cli = "go run ./cmd/worklease"
@@ -32,6 +36,7 @@ doc-test = { run = "go run ./cmd/worklease-doc-test", depends = ["build"] }
 e2e = "scripts/test-e2e.sh"
 release = "go run ./cmd/worklease-release"
 race = "scripts/test-race.sh"
+security = "betterleaks git --redact --verbose --no-banner && govulncheck ./..."
 vuln = "govulncheck ./..."
 # Keep full and race suites separate on small CI runners; concurrent Go builds
 # and subprocess-heavy tests compete for the same process/CPU budget.

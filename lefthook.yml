@@ -1,22 +1,34 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/evilmartians/lefthook/master/schema.json
+
+glob_matcher: doublestar
+
 pre-commit:
   parallel: true
-  commands:
-    gofmt:
-      glob: "*.go"
+  jobs:
+    - name: Check Go formatting
+      glob: "**/*.go"
       run: |
         for f in {staged_files}; do
           if test -f "$f"; then test -z "$(gofmt -l "$f")" || exit 1; fi
         done
     # Vet, lint, and test only packages with staged Go files; CI runs the full suite.
-    affected:
-      glob: "*.go"
+    - name: Vet, lint, and test affected Go packages
+      glob: "**/*.go"
       run: |
         unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
         pkgs=$(for f in {staged_files}; do if test -f "$f"; then dirname "$f"; fi; done | sort -u | sed 's|^|./|')
         if test -n "$pkgs"; then
           mise exec -- go vet $pkgs && mise exec -- staticcheck $pkgs && mise exec -- go test -p 1 -parallel 2 $pkgs
         fi
-    full:
-      glob: ["go.mod", "go.sum"]
+    - name: Run full test suite on module change
+      glob:
+        - go.mod
+        - go.sum
       run: env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE mise run test
+    - name: Check for secret leaks
+      run: mise exec betterleaks -- betterleaks git --pre-commit --redact --staged --verbose --no-banner
+
+commit-msg:
+  jobs:
+    - name: Check commit message
+      run: scripts/check-commit-message {1}

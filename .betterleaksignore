@@ -1,0 +1,13 @@
+# Synthetic test fixtures in historical commits.
+ec19720a9545e46c77b1c8203124d13230e065bf:internal/authority/enrollment_test.go:generic-credential-uri:30
+ec19720a9545e46c77b1c8203124d13230e065bf:internal/authority/enrollment_test.go:generic-credential-uri:41
+ec19720a9545e46c77b1c8203124d13230e065bf:internal/authority/enrollment_test.go:generic-credential-uri:42
+ec19720a9545e46c77b1c8203124d13230e065bf:internal/authority/enrollment_test.go:generic-credential-uri:43
+ec19720a9545e46c77b1c8203124d13230e065bf:internal/authority/enrollment_test.go:generic-credential-uri:44
+ec19720a9545e46c77b1c8203124d13230e065bf:internal/authority/enrollment_test.go:generic-credential-uri:45
+8c380c9161d24bdf425587316bfde43f9721f8f3:internal/queue/external_process_test.go:generic-credential-uri:481
+8c380c9161d24bdf425587316bfde43f9721f8f3:internal/queue/external_process_test.go:generic-password:435
+8c380c9161d24bdf425587316bfde43f9721f8f3:internal/queue/external_process_test.go:generic-password:481
+8c380c9161d24bdf425587316bfde43f9721f8f3:internal/config/queue_adapter_approval_test.go:generic-password:66
+8c380c9161d24bdf425587316bfde43f9721f8f3:internal/config/queue_adapter_approval_test.go:generic-password:222
+8c380c9161d24bdf425587316bfde43f9721f8f3:internal/config/queue_adapter_approval_test.go:generic-password:340
