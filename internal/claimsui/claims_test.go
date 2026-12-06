@@ -883,3 +883,25 @@ func press(m Model, key string) (Model, tea.Cmd) {
 }
 
 func screenText(s string) string { return strings.Join(strings.Fields(ansi.Strip(s)), " ") }
+
+// Catches UserQuit not distinguishing explicit user quit from external quits
+// (such as QuitMsg on SIGTERM) or ResumeMsg failing to re-report OSC 7577.
+func TestUserQuitAndResumeCallback(t *testing.T) {
+	t.Parallel()
+	resumed := 0
+	m := New()
+	m.OnResume = func() { resumed++ }
+	next, _ := m.Update(tea.ResumeMsg{})
+	m = next.(Model)
+	if resumed != 1 || m.UserQuit() {
+		t.Fatalf("after ResumeMsg: resumed=%d userQuit=%t", resumed, m.UserQuit())
+	}
+	next, _ = m.Update(tea.QuitMsg{})
+	if next.(Model).UserQuit() {
+		t.Fatal("external QuitMsg must not mark UserQuit")
+	}
+	m, cmd := press(m, "q")
+	if !m.UserQuit() || cmd == nil {
+		t.Fatalf("q key: userQuit=%t cmd=%v", m.UserQuit(), cmd)
+	}
+}

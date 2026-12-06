@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/brettinternet/worklease/internal/lease"
+	"github.com/brettinternet/worklease/internal/osc7577"
 	"github.com/brettinternet/worklease/internal/privfs"
 	"github.com/brettinternet/worklease/internal/procgroup"
 	"github.com/brettinternet/worklease/internal/reason"
@@ -113,7 +114,7 @@ func normalizeDuration(v, max time.Duration) error {
 
 func cleanEnvironment(isolated bool, claim, operation string) []string {
 	env := make([]string, 0, len(os.Environ())+2)
-	for _, item := range os.Environ() {
+	for _, item := range osc7577.StripEnv(os.Environ()) {
 		key, _, _ := strings.Cut(item, "=")
 		if strings.HasPrefix(key, "WORKLEASE_TOKEN") || key == "WORKLEASE_CREDENTIAL" {
 			continue

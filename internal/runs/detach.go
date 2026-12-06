@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/brettinternet/worklease/internal/osc7577"
 )
 
 // Environment protocol between a launcher and a detached supervisor. The
@@ -99,7 +101,7 @@ func WorkerEnv(env []string) []string { return stripProtocol(env) }
 
 func stripProtocol(env []string) []string {
 	out := make([]string, 0, len(env))
-	for _, entry := range env {
+	for _, entry := range osc7577.StripEnv(env) {
 		if strings.HasPrefix(entry, EnvSupervisorID+"=") || strings.HasPrefix(entry, EnvReadyFD+"=") {
 			continue
 		}

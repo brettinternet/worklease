@@ -101,8 +101,13 @@ worklease completion fish > ~/.config/fish/completions/worklease.fish
 
 ## Claims TUI
 
-Bare `worklease` opens the [authority-wide Claims TUI](claims-tui.md). Inspect,
+Bare `worklease` (optionally with `--home`, `--config`, `--profile`, or
+`--local`) opens the [authority-wide Claims TUI](claims-tui.md). Inspect,
 filter, renew, and release locally held claims after preview and confirmation.
+When `OSC7577_TOKEN` is set in the terminal environment, the Claims TUI,
+non-JSON terminal `watch`, and terminal `serve` report their relaunch commands
+via the Program Resume Protocol (OSC 7577), clear on normal exit or user
+interrupt, and preserve records on `SIGTERM` or `SIGHUP`.
 Task discovery and provider writes belong to the caller's task manager.
 
 ## Common lifecycle

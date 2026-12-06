@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,44 +13,50 @@ import (
 )
 
 func runClaims(ctx context.Context, cmd *urfave.Command, s *boundary) error {
-	ctx, cancel := context.WithCancel(ctx)
+	tuiCtx, stopHangup := watchHangup(ctx)
+	defer stopHangup()
+	tuiCtx, cancel := context.WithCancel(tuiCtx)
 	defer cancel()
-	backend, err := authorityFor(ctx, cmd, false)
+	backend, err := authorityFor(tuiCtx, cmd, false)
 	if err != nil {
 		return err
 	}
 	defer backend.Close()
+	resumeArgv, resumeCWD := claimsResumeSpec(s.invocationArgs(), backend)
+	resume := newResumeSession(s.writer, resumeArgv, resumeCWD)
+	defer resume.Close()
 	scope := "local"
 	if backend.Remote {
 		scope = "remote"
 	}
 	model := newClaimsOnlyModel(fmt.Sprintf("%s %s", backend.ProfileName, backend.AuthorityID()), scope, false)
-	configureClaims(&model, backend, ctx, backend.Config.SessionID)
+	model.OnResume = resume.Report
+	configureClaims(&model, backend, tuiCtx, backend.Config.SessionID)
 	if !backend.Remote {
 		// A fresh home has no database to hold open. Reopen for each read so
 		// claims created in another process become visible without restarting.
 		model.Claims.Refresh = func(cursor string) tea.Cmd {
 			return func() tea.Msg {
-				reader, err := authorityFor(ctx, cmd, false)
+				reader, err := authorityFor(tuiCtx, cmd, false)
 				if err != nil {
 					return claimsui.ClaimsRefreshMsg{ClaimsErr: err, EventsErr: err}
 				}
 				defer reader.Close()
-				return claimsui.ClaimsRefreshCmd(ctx, reader.API, cursor)()
+				return claimsui.ClaimsRefreshCmd(tuiCtx, reader.API, cursor)()
 			}
 		}
 		model.Claims.LoadHistory = func(claimID, resource, cursor string) tea.Cmd {
 			return func() tea.Msg {
-				reader, err := authorityFor(ctx, cmd, false)
+				reader, err := authorityFor(tuiCtx, cmd, false)
 				if err != nil {
 					return claimsui.ClaimHistoryMsg{ClaimID: claimID, Resource: resource, Err: err}
 				}
 				defer reader.Close()
-				return claimsui.ClaimHistoryCmd(ctx, reader.API, claimID, resource, cursor)()
+				return claimsui.ClaimHistoryCmd(tuiCtx, reader.API, claimID, resource, cursor)()
 			}
 		}
 		model.Claims.ResolveHandles = func(claims []lease.ClaimView) map[string]claimsui.ClaimsHandle {
-			reader, err := authorityFor(ctx, cmd, false)
+			reader, err := authorityFor(tuiCtx, cmd, false)
 			if err != nil {
 				return nil
 			}
@@ -67,9 +74,22 @@ func runClaims(ctx context.Context, cmd *urfave.Command, s *boundary) error {
 		defer writer.Close()
 		return mutateClaimsHandle(actionCtx, writer, claim, selected, release, reasonText)
 	}
-	program := tea.NewProgram(model, tea.WithOutput(s.writer), tea.WithContext(ctx), tea.WithAltScreen(), tea.WithMouseCellMotion())
-	_, err = program.Run()
-	return err
+	resume.Report()
+	stopContinue := watchContinue(tuiCtx, resume.Report)
+	program := tea.NewProgram(model, tea.WithOutput(s.writer), tea.WithContext(tuiCtx), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	final, runErr := program.Run()
+	stopContinue()
+	userQuit := false
+	if result, ok := final.(claimsui.Model); ok {
+		userQuit = result.UserQuit()
+	}
+	if (userQuit && tuiCtx.Err() == nil && runErr == nil) || errors.Is(context.Cause(ctx), ErrUserInterrupt) || errors.Is(runErr, tea.ErrInterrupted) {
+		resume.Clear()
+	}
+	if tuiCtx.Err() != nil || errors.Is(runErr, tea.ErrInterrupted) {
+		return nil
+	}
+	return runErr
 }
 
 func newClaimsOnlyModel(authority, scope string, highContrast bool) claimsui.Model {

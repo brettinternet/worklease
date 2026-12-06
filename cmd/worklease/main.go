@@ -5,8 +5,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/signal"
-	"syscall"
 
 	appcli "github.com/brettinternet/worklease/internal/cli"
 	"github.com/brettinternet/worklease/internal/output"
@@ -23,7 +21,7 @@ var (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := appcli.SignalContext(context.Background())
 	defer stop()
 	if err := run(ctx, os.Args); err != nil {
 		if !appcli.JSONErrorHandled(err) {

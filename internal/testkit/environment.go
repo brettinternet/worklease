@@ -76,8 +76,9 @@ func IsolateProcessEnvironment() (func(), error) {
 	preserve := helperEnvironmentForInvocation(before, os.Args)
 	for _, entry := range before {
 		key, _, ok := strings.Cut(entry, "=")
-		// Contact lookup must not reach the developer's live agents.
-		if ok && (strings.HasPrefix(key, "WORKLEASE_") || strings.HasPrefix(key, "GIT_") || key == "CLAUDE_CONFIG_DIR" || key == "HERDR_SOCKET_PATH") {
+		// Contact lookup must not reach the developer's live agents, and tests
+		// must not emit OSC 7577 reports into the developer's terminal.
+		if ok && (strings.HasPrefix(key, "WORKLEASE_") || strings.HasPrefix(key, "GIT_") || key == "CLAUDE_CONFIG_DIR" || key == "HERDR_SOCKET_PATH" || key == "OSC7577_TOKEN") {
 			_ = os.Unsetenv(key)
 		}
 	}
@@ -106,6 +107,7 @@ var testHelperInvocations = map[string][]string{
 	"TestGuardHelperProcess":                      {"WORKLEASE_GO_HELPER"},
 	"TestHandleCLIProcessHelper":                  {"WORKLEASE_HANDLE_TEST_HELPER"},
 	"TestHostedLockSurvivesPausedHolder":          {"WORKLEASE_HOSTED_HOLDER", "WORKLEASE_HOSTED_HOME"},
+	"TestOSC7577ProcessHelper":                    {"WORKLEASE_OSC7577_HELPER", "WORKLEASE_OSC7577_ARGS", "WORKLEASE_OSC7577_HOME", "OSC7577_TOKEN"},
 	"TestProcessHelper":                           {"WORKLEASE_TEST_HELPER"},
 	"TestStoreEventProcessHelper":                 {"WORKLEASE_STORE_EVENT_HOME", "WORKLEASE_STORE_EVENT_RESULT"},
 	"TestWatchSubprocessEventWakesFilteredWaiter": {"WORKLEASE_WATCH_HELPER", "WORKLEASE_WATCH_HOME", "WORKLEASE_WATCH_CURSOR"},

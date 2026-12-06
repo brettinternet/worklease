@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -381,11 +382,28 @@ func newCommands(s *boundary) []*urfavecli.Command {
 				return err
 			}
 		}
-		srv, err := workleaseserver.New(ctx, cfg, allowInsecureHTTP, logger)
+		serveCtx, stopHangup := watchHangup(ctx)
+		defer stopHangup()
+		srv, err := workleaseserver.New(serveCtx, cfg, allowInsecureHTTP, logger)
 		if err != nil {
 			return s.handle(cmd, err)
 		}
-		return srv.Serve(ctx, allowInsecureHTTP)
+		resumeArgv, resumeCWD := serveResumeSpec(s.invocationArgs(), cmd, path)
+		resume := newResumeSession(s.writer, resumeArgv, resumeCWD)
+		defer resume.Close()
+		stopContinue := func() {}
+		if resume != nil {
+			srv.SetOnListening(func() {
+				resume.Report()
+				stopContinue = watchContinue(serveCtx, resume.Report)
+			})
+		}
+		err = srv.Serve(serveCtx, allowInsecureHTTP)
+		stopContinue()
+		if serveCtx.Err() == nil || errors.Is(context.Cause(ctx), ErrUserInterrupt) {
+			resume.Clear()
+		}
+		return err
 	}
 	usageText(serve, "worklease serve [--server-config FILE] [--allow-insecure-http] [--log-format FORMAT] [--metrics-listen HOST:PORT]")
 	detail(serve, "Serve one marked hosted authority using --server-config, WORKLEASE_SERVER_CONFIG, or the default user configuration. TLS is required unless insecure HTTP is explicitly enabled by the file or flag.")

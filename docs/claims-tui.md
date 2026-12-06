@@ -1,8 +1,10 @@
 # Claims TUI
 
-Run bare `worklease` with stdin and stdout attached to a terminal. It opens the
-selected authority's public claims without creating configuration or a local
-store merely for browsing. Non-interactive invocation prints help instead.
+Run bare `worklease` (optionally with authority-selection global flags `--home`,
+`--config`, `--profile`, or `--local`) with stdin and stdout attached to a
+terminal. It opens the selected authority's public claims without creating
+configuration or a local store merely for browsing. Non-interactive invocation
+prints help instead.
 
 Use `j`/`k` or arrows to select, Enter to open details, and Tab to switch between
 Summary and History. Click to select, click again to open, and scroll with the
@@ -30,6 +32,14 @@ Local History shows retained public lifecycle events and operation states,
 never credentials or checkpoint contents. Remote authorities expose only
 public list fields, not other sessions' history. Poll failures retain the
 last snapshot as stale and disable mutations until refreshed.
+
+When the terminal advertises the Program Resume Protocol via `OSC7577_TOKEN`,
+the Claims TUI reports its relaunch command (preserving flag- or
+environment-selected `--home`, `--config`, `--profile`, or `--local`, and `cwd`)
+on startup and on resume (`SIGCONT`). `OSC7577_TOKEN` is removed from child
+environments so subprocesses do not overwrite the record. Explicit user quit
+(`q`, `ctrl-c`, or `SIGINT`) sends `clear=1`; `SIGTERM` and `SIGHUP` leave the
+record intact so the terminal can relaunch `worklease`.
 
 Task discovery, readiness, and provider mutations belong to the caller's task
 manager. Worklease coordinates claims only.

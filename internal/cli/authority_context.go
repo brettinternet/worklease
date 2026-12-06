@@ -38,14 +38,15 @@ func (a authorityWithDefaults) GuardDispatchAllowed(ttl time.Duration) bool {
 }
 
 type authorityContext struct {
-	API         commandAuthority
-	Local       *lease.Service
-	Store       *store.Store
-	Config      config.Config
-	Profile     *config.Profile
-	HTTP        *authority.HTTPClient
-	ProfileName string
-	Remote      bool
+	API             commandAuthority
+	Local           *lease.Service
+	Store           *store.Store
+	Config          config.Config
+	Profile         *config.Profile
+	HTTP            *authority.HTTPClient
+	ProfileName     string
+	SelectionSource string
+	Remote          bool
 }
 
 func (a *authorityContext) Close() error {
@@ -124,7 +125,7 @@ func authorityForSelection(ctx context.Context, cmd *urfave.Command, write bool,
 			st.Close()
 			return nil, err
 		}
-		return &authorityContext{API: authorityWithDefaults{Authority: local, ttl: cfg.TTL, local: svc}, Local: svc, Store: st, Config: cfg, ProfileName: config.LocalProfileName}, nil
+		return &authorityContext{API: authorityWithDefaults{Authority: local, ttl: cfg.TTL, local: svc}, Local: svc, Store: st, Config: cfg, ProfileName: config.LocalProfileName, SelectionSource: selected.Source}, nil
 	}
 	pending := authority.NewFilePendingStore(filepath.Join(cfg.Home, "pending", selected.Name))
 	client, err := authority.NewHTTPClient(*selected.Profile, pending, nil)
@@ -136,5 +137,5 @@ func authorityForSelection(ctx context.Context, cmd *urfave.Command, write bool,
 		return nil, err
 	}
 	profile := *selected.Profile
-	return &authorityContext{API: authorityWithDefaults{Authority: remote, ttl: cfg.TTL}, Config: cfg, Profile: &profile, HTTP: client, ProfileName: selected.Name, Remote: true}, nil
+	return &authorityContext{API: authorityWithDefaults{Authority: remote, ttl: cfg.TTL}, Config: cfg, Profile: &profile, HTTP: client, ProfileName: selected.Name, SelectionSource: selected.Source, Remote: true}, nil
 }

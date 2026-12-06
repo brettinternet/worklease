@@ -135,11 +135,38 @@ func NewRootCommand(version, commit, buildTime string, stdout, stderr io.Writer)
 	return root
 }
 
-// Only the exact bare command may enter the TUI. A pipe on either side, or
-// any explicit flag (including --json), keeps the existing help behavior.
+// Bare `worklease`, optionally with authority-selection global flags (--home,
+// --config, --profile, --local), enters the TUI when stdin and stdout are
+// terminals. Pipes, other flags (such as --json), and subcommands keep the
+// existing help behavior.
 func bareInteractive(args []string, stdin *os.File, stdout io.Writer) bool {
 	out, ok := stdout.(*os.File)
-	return len(args) == 1 && stdin != nil && ok && term.IsTerminal(int(stdin.Fd())) && term.IsTerminal(int(out.Fd()))
+	if len(args) == 0 || stdin == nil || !ok || !term.IsTerminal(int(stdin.Fd())) || !term.IsTerminal(int(out.Fd())) {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--local" || arg == "--local=true" || arg == "--local=false":
+			continue
+		case arg == "--home" || arg == "-H" || arg == "--config" || arg == "--profile":
+			if i+1 >= len(args) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(arg, "--home=") || strings.HasPrefix(arg, "-H=") || strings.HasPrefix(arg, "--config=") || strings.HasPrefix(arg, "--profile="):
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (s *boundary) invocationArgs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.invocation...)
 }
 
 func (s *boundary) jsonRequested(cmd *urfavecli.Command) bool {

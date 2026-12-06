@@ -331,6 +331,7 @@ type Server struct {
 	http            *http.Server
 	metricsHTTP     *http.Server
 	cancel          context.CancelFunc
+	onListening     func()
 	rates           *limiter
 	watches         *watchLimiter
 	metrics         *serverMetrics
@@ -421,6 +422,10 @@ func New(ctx context.Context, cfg Config, allowInsecureHTTP bool, logger *slog.L
 // Handler exposes the protocol handler for embedding and transport tests.
 func (s *Server) Handler() http.Handler { return s.handler() }
 
+// SetOnListening registers a callback invoked once Serve has bound its
+// listeners and is ready to accept connections.
+func (s *Server) SetOnListening(fn func()) { s.onListening = fn }
+
 func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 	defer func() { _ = s.store.Close() }()
 	if ctx == nil {
@@ -463,6 +468,9 @@ func (s *Server) Serve(ctx context.Context, allowInsecureHTTP bool) error {
 		endpoint = transport + "://" + listener.Addr().String()
 	}
 	s.logger.Info("listening", "address", listener.Addr().String(), "transport", transport, "advertisedEndpoint", endpoint)
+	if s.onListening != nil {
+		s.onListening()
+	}
 	var gcWG sync.WaitGroup
 	var cancelGC context.CancelFunc
 	if s.gcInterval > 0 {

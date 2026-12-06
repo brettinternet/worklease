@@ -19,7 +19,9 @@ type Model struct {
 	Filtering, Help  bool
 	HighContrast     bool
 	HelpOffset       int
+	OnResume         func()
 	pendingG         bool
+	userQuit         bool
 }
 
 type mode int
@@ -63,6 +65,10 @@ func (m Model) Init() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
+	case tea.ResumeMsg:
+		if m.OnResume != nil {
+			m.OnResume()
+		}
 	case tea.WindowSizeMsg:
 		m.Width, m.Height = v.Width, v.Height
 	case ClaimsRefreshMsg:
@@ -193,11 +199,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// UserQuit reports whether the program exited from an explicit user quit key
+// rather than an external signal or terminal loss.
+func (m Model) UserQuit() bool { return m.userQuit }
+
 func (m Model) requestQuit() (tea.Model, tea.Cmd) {
 	if m.Claims.mutating {
 		m.Notice = "Wait for Claims action outcome before exiting"
 		return m, nil
 	}
+	m.userQuit = true
 	return m, tea.Quit
 }
 

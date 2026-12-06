@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -50,7 +51,21 @@ func watchAction(s *boundary) func(context.Context, *urfave.Command) error {
 		if backend.Remote && cmd.IsSet("poll-interval") {
 			return s.handle(cmd, reason.Invalid("poll-interval is local-only"))
 		}
-		result, err := backend.API.Watch(ctx, watchpkg.Request{Cursor: cursor, Resources: resources, Until: until, Timeout: timeout, PollInterval: backend.Config.PollInterval})
+		watchCtx, stopHangup := watchHangup(ctx)
+		defer stopHangup()
+		var resume *resumeSession
+		if !s.jsonRequested(cmd) {
+			resumeArgv, resumeCWD := watchResumeSpec(s.invocationArgs(), cmd, backend, resources, cursor, until, timeout)
+			resume = newResumeSession(s.writer, resumeArgv, resumeCWD)
+			defer resume.Close()
+		}
+		resume.Report()
+		stopContinue := watchContinue(watchCtx, resume.Report)
+		result, err := backend.API.Watch(watchCtx, watchpkg.Request{Cursor: cursor, Resources: resources, Until: until, Timeout: timeout, PollInterval: backend.Config.PollInterval})
+		stopContinue()
+		if watchCtx.Err() == nil || errors.Is(context.Cause(ctx), ErrUserInterrupt) {
+			resume.Clear()
+		}
 		if err != nil {
 			return s.handle(cmd, err)
 		}
