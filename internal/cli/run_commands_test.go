@@ -256,14 +256,16 @@ func TestRunEndsBackgroundWorkerProcessesOnExit(t *testing.T) {
 	t.Parallel()
 	home, _ := testkit.Home(t)
 	pidFile := filepath.Join(t.TempDir(), "pid")
-	if _, err := supervisedRun(t, home, "--", "sh", "-c", `sleep 60 >/dev/null 2>&1 & echo $! > "$0"`, pidFile); err != nil {
+	// On Windows Git Bash (MSYS2), $! is an MSYS virtual PID rather than the
+	// Win32 PID that runs.Alive queries; /proc/$p/winpid exposes the real PID.
+	if _, err := supervisedRun(t, home, "--", "sh", "-c", `sleep 60 >/dev/null 2>&1 & p=$!; if [ -r "/proc/$p/winpid" ]; then cat "/proc/$p/winpid"; else echo "$p"; fi > "$0"`, pidFile); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(pidFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	pid, err := strconv.Atoi(strings.Trim(string(data), "\x00\r\n\t "))
 	if err != nil {
 		t.Fatal(err)
 	}
