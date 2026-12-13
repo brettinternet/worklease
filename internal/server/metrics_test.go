@@ -74,6 +74,18 @@ func writeSelfSignedCert(t *testing.T, dir string, notAfter time.Time) (string, 
 	return certPath, keyPath
 }
 
+func TestNewLoggerValidatesFormatWithNilWriter(t *testing.T) {
+	t.Parallel()
+	for _, format := range []string{"", "text", "json"} {
+		if _, err := NewLogger(nil, format); err != nil {
+			t.Errorf("NewLogger(nil, %q): %v", format, err)
+		}
+	}
+	if _, err := NewLogger(nil, "xml"); err == nil {
+		t.Fatal("NewLogger(nil, \"xml\") unexpectedly accepted invalid format")
+	}
+}
+
 func TestStructuredLoggingFormatsAndSecretRedaction(t *testing.T) {
 	t.Parallel()
 	for _, format := range []string{"text", "json"} {
