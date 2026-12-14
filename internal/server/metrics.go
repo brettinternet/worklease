@@ -24,16 +24,20 @@ import (
 // NewLogger creates a structured slog logger for the hosted server.
 // Supported formats are "text" (default when empty) and "json".
 func NewLogger(w io.Writer, format string) (*slog.Logger, error) {
+	normalized := normalizeLogFormat(format)
+	switch normalized {
+	case "", "text", "json":
+	default:
+		return nil, reason.New(reason.ReasonConfigInvalid, "logFormat must be text or json")
+	}
 	if w == nil {
 		return slog.New(slog.DiscardHandler), nil
 	}
-	switch normalizeLogFormat(format) {
+	switch normalized {
 	case "", "text":
 		return slog.New(slog.NewTextHandler(w, nil)), nil
-	case "json":
-		return slog.New(slog.NewJSONHandler(w, nil)), nil
 	default:
-		return nil, reason.New(reason.ReasonConfigInvalid, "logFormat must be text or json")
+		return slog.New(slog.NewJSONHandler(w, nil)), nil
 	}
 }
 
